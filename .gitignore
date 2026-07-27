@@ -1,0 +1,14 @@
+# Build output
+/ccwatcher
+/ccwatcher.exe
+*.exe
+
+# Local CA + leaf certs (generated, host-specific, sensitive keys)
+/ca/
+
+# Runtime logs
+/logs/
+
+# Go
+*.test
+*.out

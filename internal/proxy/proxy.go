@@ -1,0 +1,337 @@
+package proxy
+
+// The proxy core: a CONNECT proxy that decrypts the relay host with our leaf
+// cert, tunnels every other host untouched, relays each decrypted request to the
+// real relay, and records how the response stream ends. finish() emits both the
+// machine-readable JSONL event and the human-readable .log line.
+
+import (
+	"bufio"
+	"crypto/tls"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"ccwatcher/internal/config"
+	"ccwatcher/internal/diag"
+	"ccwatcher/internal/logx"
+)
+
+// Proxy is the decrypting CONNECT proxy. Fields are exported so main (and tests)
+// can construct one directly.
+type Proxy struct {
+	Cfg    config.Config
+	Log    *logx.Logger
+	TLSCfg *tls.Config
+
+	connN int
+	mu    sync.Mutex
+}
+
+func (p *Proxy) nextID() int {
+	p.mu.Lock()
+	p.connN++
+	n := p.connN
+	p.mu.Unlock()
+	return n
+}
+
+// ServeHTTP handles CONNECT: decrypt the relay host, tunnel everything else.
+func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodConnect {
+		http.Error(w, "use CONNECT", http.StatusMethodNotAllowed)
+		return
+	}
+	host, _, _ := net.SplitHostPort(r.Host)
+	if host == "" {
+		host = r.Host
+	}
+
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "no hijack", http.StatusInternalServerError)
+		return
+	}
+	clientConn, _, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+
+	if host == p.Cfg.Target {
+		p.handleDecrypt(clientConn)
+	} else {
+		p.handleTunnel(clientConn, r.Host)
+	}
+}
+
+// handleTunnel passes non-relay hosts through untouched (no decryption).
+func (p *Proxy) handleTunnel(client net.Conn, hostport string) {
+	defer client.Close()
+	if _, _, err := net.SplitHostPort(hostport); err != nil {
+		hostport = net.JoinHostPort(hostport, "443")
+	}
+	up, err := net.DialTimeout("tcp", hostport, 10*time.Second)
+	if err != nil {
+		return
+	}
+	defer up.Close()
+	go io.Copy(up, client)
+	io.Copy(client, up)
+}
+
+// handleDecrypt terminates TLS with our leaf cert, then serves the decrypted
+// HTTP request(s) on the connection.
+func (p *Proxy) handleDecrypt(client net.Conn) {
+	tlsConn := tls.Server(client, p.TLSCfg)
+	if err := tlsConn.Handshake(); err != nil {
+		p.Log.Event(map[string]any{"event": "tls_handshake_error", "code": err.Error()})
+		client.Close()
+		return
+	}
+	// Serve HTTP/1.1 over the decrypted conn. One goroutine reads requests.
+	br := bufio.NewReader(tlsConn)
+	for {
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			tlsConn.Close()
+			return
+		}
+		if !p.handleRequest(tlsConn, req) {
+			tlsConn.Close()
+			return
+		}
+	}
+}
+
+// handleRequest proxies one decrypted request to the real relay and records the
+// stream. Returns false when the connection should close.
+func (p *Proxy) handleRequest(client net.Conn, req *http.Request) bool {
+	id := p.nextID()
+	start := time.Now()
+	stat := &diag.ConnStat{
+		ID:       id,
+		Host:     p.Cfg.Target,
+		Method:   req.Method,
+		Path:     req.URL.Path,
+		IsStream: strings.Contains(req.URL.Path, "/v1/messages"),
+	}
+	if stat.IsStream {
+		stat.SSE = &diag.SSEState{}
+	}
+
+	// Build the upstream request to the real relay over normal TLS.
+	upURL := fmt.Sprintf("https://%s:%d%s", p.Cfg.Target, p.Cfg.TargetPrt, req.URL.RequestURI())
+	upReq, err := http.NewRequest(req.Method, upURL, req.Body)
+	if err != nil {
+		return false
+	}
+	for k, vv := range req.Header {
+		// Drop compression so the SSE stream stays plaintext for parsing.
+		if strings.EqualFold(k, "Accept-Encoding") {
+			continue
+		}
+		for _, v := range vv {
+			upReq.Header.Add(k, v)
+		}
+	}
+	upReq.Host = p.Cfg.Target
+
+	client.SetDeadline(time.Time{}) // stream can be long; manage idleness ourselves
+
+	resp, err := StreamClient.Do(upReq)
+	if err != nil {
+		stat.ErrStr = err.Error()
+		stat.ClosedBy = "server"
+		stat.Reason = "upstream_error"
+		p.finish(stat, start)
+		writeGatewayError(client)
+		return false
+	}
+	defer resp.Body.Close()
+	stat.Status = resp.StatusCode
+
+	// Write status line + headers back to the client. Strip hop-by-hop headers
+	// and force close-delimited framing: we relay an unknown-length body (SSE)
+	// over a hijacked socket. Node's http server used to add chunked encoding for
+	// us; here we must frame it ourselves, and read-until-close is the only
+	// framing that stays unambiguous without re-chunking every stream.
+	var hdr strings.Builder
+	fmt.Fprintf(&hdr, "HTTP/1.1 %d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode))
+	for k, vv := range resp.Header {
+		if isHopByHop(k) {
+			continue
+		}
+		for _, v := range vv {
+			fmt.Fprintf(&hdr, "%s: %s\r\n", k, v)
+		}
+	}
+	hdr.WriteString("Connection: close\r\n")
+	hdr.WriteString("\r\n")
+	if _, err := client.Write([]byte(hdr.String())); err != nil {
+		stat.ClosedBy = "client"
+		p.finish(stat, start)
+		return false
+	}
+
+	// Relay the body, watching for idle stalls and parsing SSE as we go.
+	stall := newStallWatcher(p, stat, start)
+	defer stall.stop()
+
+	var bodyBuf strings.Builder
+	buf := make([]byte, 32*1024)
+	firstByte := false
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if !firstByte {
+				firstByte = true
+				stat.TTFBMS = time.Since(start).Milliseconds()
+			}
+			stall.mark()
+			stat.BytesDown += int64(n)
+			chunk := buf[:n]
+			if stat.IsStream && stat.SSE != nil {
+				stat.SSE.Feed(string(chunk))
+			}
+			// Capture the body when full-body logging is on, or whenever the relay
+			// returned an HTTP error — the error JSON (e.g. {"type":"error",...}) is
+			// the most useful thing to see, and it's small. Cap the error capture so
+			// a huge error page can't blow up memory.
+			if p.Cfg.BodyMode == "full" || (stat.Status >= 400 && bodyBuf.Len() < 8*1024) {
+				bodyBuf.Write(chunk)
+			}
+			if _, werr := client.Write(chunk); werr != nil {
+				stat.ClosedBy = "client"
+				stat.Reason = "client_write_error"
+				p.finish(stat, start)
+				return false
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				stat.UpstrEnded = true
+				stat.ClosedBy = "server"
+				stat.Reason = "upstream_end"
+			} else {
+				stat.ErrStr = rerr.Error()
+				stat.ClosedBy = "server"
+				stat.Reason = "upstream_error"
+			}
+			break
+		}
+	}
+
+	if p.Cfg.BodyMode == "full" {
+		s := bodyBuf.String()
+		if len(s) > 4000 {
+			s = s[len(s)-4000:]
+		}
+		stat.BodySample = s
+	} else if stat.Status >= 400 && bodyBuf.Len() > 0 {
+		// For an error response, the head of the body holds the error message;
+		// keep a short leading slice regardless of body mode.
+		s := bodyBuf.String()
+		if len(s) > 2000 {
+			s = s[:2000]
+		}
+		stat.BodySample = s
+	}
+	p.finish(stat, start)
+
+	// We advertised Connection: close and used close-delimited framing, so this
+	// connection is single-use. Always close it.
+	return false
+}
+
+// finish emits the machine-readable JSONL event and the human-readable .log line
+// for one completed connection.
+func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
+	stat.DurationMS = time.Since(start).Milliseconds()
+	stat.Verdict = stat.Classify()
+
+	m := map[string]any{
+		"event":      "conn_close",
+		"id":         stat.ID,
+		"host":       stat.Host,
+		"method":     stat.Method,
+		"path":       stat.Path,
+		"status":     stat.Status,
+		"ttfbMs":     stat.TTFBMS,
+		"durationMs": stat.DurationMS,
+		"bytesUp":    stat.BytesUp,
+		"bytesDown":  stat.BytesDown,
+		"stalls":     stat.Stalls,
+		"closedBy":   stat.ClosedBy,
+		"reason":     stat.Reason,
+		"verdict":    stat.Verdict,
+	}
+	if stat.ErrStr != "" {
+		m["error"] = stat.ErrStr
+	}
+	if stat.SSE != nil {
+		sseMap := map[string]any{
+			"events":     stat.SSE.Events,
+			"lastType":   stat.SSE.LastType,
+			"gotStop":    stat.SSE.GotStop,
+			"stopReason": stat.SSE.StopReason,
+		}
+		if tools := stat.SSE.ToolList(); len(tools) > 0 {
+			sseMap["tools"] = tools
+		}
+		m["sse"] = sseMap
+	}
+	if stat.BodySample != "" {
+		m["bodySample"] = stat.BodySample
+	}
+	p.Log.Event(m)
+
+	// Human-readable line for both the console and the .log file.
+	icon, label, cause := diag.VerdictZH(stat.Verdict)
+	dur := float64(stat.DurationMS) / 1000
+	kb := float64(stat.BytesDown) / 1024
+	// Compact detail tail: how many SSE events, last one seen, stall count.
+	detail := ""
+	if stat.SSE != nil {
+		detail = fmt.Sprintf("，收到%d个事件，最后=%s", stat.SSE.Events, dashIfEmpty(stat.SSE.LastType))
+	}
+	if len(stat.Stalls) > 0 {
+		detail += fmt.Sprintf("，卡顿%d次", len(stat.Stalls))
+	}
+	if stat.SSE != nil {
+		if tools := stat.SSE.ToolSummary(); tools != "" {
+			detail += fmt.Sprintf("，工具调用=[%s]", tools)
+		}
+	}
+	line := fmt.Sprintf("%s #%d %s  用时%.1fs 收到%.1fKB%s — %s",
+		icon, stat.ID, label, dur, kb, detail, cause)
+	logx.Say("%s", line)
+	p.Log.Human(line)
+}
+
+func dashIfEmpty(s string) string {
+	if s == "" {
+		return "无"
+	}
+	return s
+}
+
+func writeGatewayError(client net.Conn) {
+	client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+}
+
+// isHopByHop reports whether a header is connection-specific and must not be
+// forwarded. We also drop Content-Length/Transfer-Encoding because we re-frame
+// the body as close-delimited.
+func isHopByHop(h string) bool {
+	switch strings.ToLower(h) {
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+		"te", "trailer", "transfer-encoding", "upgrade", "content-length":
+		return true
+	}
+	return false
+}
