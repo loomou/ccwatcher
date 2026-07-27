@@ -1,0 +1,109 @@
+# ccwatcher
+
+A single-binary decrypting proxy that diagnoses why Claude Code streams silently
+disconnect when routed through a third-party relay.
+
+Claude Code talks to Anthropic's Messages API over HTTPS with Server-Sent Events.
+When a relay sits in the middle, a response stream can end in ways the client can't
+distinguish: a clean `message_stop`, a silent truncation with no stop event, an idle
+stall, a TCP reset, or an HTTP error. ccwatcher terminates TLS for the relay host
+locally, reads the raw SSE wire traffic, and records **how each stream actually
+ended** — so you can tell a relay-side truncation apart from a client-side cancel.
+
+[中文](docs/README.zh-CN.md)
+
+## What it does
+
+1. Derives the relay host from `ANTHROPIC_BASE_URL` (or `MON_TARGET`, or `--target`).
+2. Self-heals a local CA: (re)signs the leaf cert whenever its SAN no longer matches
+   the target host, so switching relays just works.
+3. Runs a `CONNECT` proxy that decrypts **only** the relay host, tunnels everything
+   else untouched, and classifies each SSE response's ending.
+4. Optionally launches `claude` with `HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS` set for
+   you.
+5. `--analyze` prints a report from the day's log and exits.
+
+## Install
+
+```
+go build -o ccwatcher.exe ./cmd/ccwatcher
+```
+
+Requires Go 1.24+. No external dependencies — the CA and leaf certs are managed with
+the standard library's `crypto/x509` (no openssl).
+
+## Usage
+
+```
+ccwatcher --target www.example.com   # start proxy for that relay, then run claude
+ccwatcher --target host:port         # relay on a non-443 port
+ccwatcher                            # derive the target from ANTHROPIC_BASE_URL
+ccwatcher --no-claude                # proxy only (set the two env vars yourself)
+ccwatcher --analyze                  # print a report from today's log and exit
+```
+
+Target precedence: `--target` flag > `MON_TARGET` env > `ANTHROPIC_BASE_URL`.
+
+With `--no-claude`, point your own shell at the proxy:
+
+```
+$env:HTTPS_PROXY = "http://127.0.0.1:<port>"
+$env:NODE_EXTRA_CA_CERTS = "<path to ca/ca-cert.pem>"
+```
+
+The local CA cert lives under `ca/`. Trust it in whatever process you want to route
+through the proxy; ccwatcher only decrypts the configured relay host and passes all
+other CONNECT targets through as an opaque tunnel.
+
+## Output
+
+Every request is logged twice, under `logs/`:
+
+- `ccwatcher-<date>.jsonl` — one structured event per connection close, for tooling.
+- `ccwatcher-<date>.log` — a human-readable line per connection.
+
+Each connection gets a **verdict** describing how the stream ended:
+
+| verdict | meaning |
+| --- | --- |
+| `clean_stop:<reason>` | ended with `message_stop` (`end_turn`, `tool_use`, ...) |
+| `truncated_no_stop` | stream body ended with no `message_stop` — the silent disconnect |
+| `stalled_then_close` | went idle past the stall threshold, then FIN |
+| `stalled_then_reset` | went idle, then TCP RST |
+| `server_reset` | upstream sent a TCP RST |
+| `timeout` | request timed out |
+| `sse_error:<type>` | an SSE `error` event was received |
+| `http_error:<code>` | non-2xx HTTP status (401/403/429/5xx ...) |
+| `client_closed_first` | the client hung up before the server finished |
+| `upstream_error` | the proxy couldn't complete the upstream request |
+
+`--analyze` aggregates these across a day's log and groups HTTP-error responses so
+patterns stand out — a run of 502/504 points at the relay/gateway, 429 at rate
+limiting, 401/403 at auth.
+
+## Project layout
+
+```
+cmd/ccwatcher/main.go      startup wiring: flag parsing, process orchestration
+internal/
+  config/                  configuration and relay-target resolution
+  certs/                   local CA + self-healing leaf cert management
+  logx/                    dual .jsonl + human-readable .log writer
+  diag/                    SSE parsing, tool_use tracking, verdict classification
+  proxy/                   CONNECT proxy: routing, TLS termination, relay, logging,
+                           idle-stall watcher, out-of-band reachability probe
+  report/                  the --analyze report generator
+```
+
+## Security notes
+
+- ccwatcher runs a local man-in-the-middle for the relay host by design. Keep the
+  generated `ca/` private key on your own machine; anything that trusts it will trust
+  certs ccwatcher signs.
+- The proxy binds to `127.0.0.1` only and has no authentication — it is meant to run
+  on your own machine for your own traffic, not to be exposed on a network.
+- Logs can contain request/response metadata. Review before sharing.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

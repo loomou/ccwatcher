@@ -1,0 +1,99 @@
+# ccwatcher
+
+一个单文件的解密代理，用于诊断 Claude Code 经第三方中转（relay）时数据流为何会静默断开（断流）。
+
+Claude Code 通过 HTTPS + Server-Sent Events 与 Anthropic 的 Messages API 通信。当中间隔着一层
+relay 时，一个响应流的结束方式客户端往往无法分辨：正常的 `message_stop`、没有 stop 事件的静默截断、
+空闲卡死、TCP 重置，或是 HTTP 错误。ccwatcher 在本地为 relay 主机终结 TLS，读取原始的 SSE 报文，并
+记录**每个流实际是怎么结束的**——这样你就能把 relay 端的截断和客户端主动取消区分开。
+
+> English version: [../README.md](../README.md)
+
+## 它做了什么
+
+1. 从 `ANTHROPIC_BASE_URL`（或 `MON_TARGET`、或 `--target`）推导出 relay 主机。
+2. 自愈本地 CA：一旦 leaf 证书的 SAN 与目标主机不匹配，就自动重新签发，因此切换 relay 无需手动干预。
+3. 运行一个 `CONNECT` 代理：**只**解密 relay 主机，其余流量原样隧道透传，并对每个 SSE 响应的结束方式
+   进行分类。
+4. 可选地帮你带上 `HTTPS_PROXY` 与 `NODE_EXTRA_CA_CERTS` 启动 `claude`。
+5. `--analyze` 从当天日志生成一份报告后退出。
+
+## 安装
+
+```
+go build -o ccwatcher.exe ./cmd/ccwatcher
+```
+
+需要 Go 1.24+。无外部依赖——CA 与 leaf 证书全部用标准库 `crypto/x509` 管理（不依赖 openssl）。
+
+## 用法
+
+```
+ccwatcher --target www.example.com   # 为该 relay 启动代理，然后运行 claude
+ccwatcher --target host:port         # relay 使用非 443 端口
+ccwatcher                            # 从 ANTHROPIC_BASE_URL 推导目标
+ccwatcher --no-claude                # 仅代理（两个环境变量自己设置）
+ccwatcher --analyze                  # 从当天日志打印报告后退出
+```
+
+目标优先级：`--target` 参数 > `MON_TARGET` 环境变量 > `ANTHROPIC_BASE_URL`。
+
+使用 `--no-claude` 时，在自己的终端里指向代理：
+
+```
+$env:HTTPS_PROXY = "http://127.0.0.1:<端口>"
+$env:NODE_EXTRA_CA_CERTS = "<ca/ca-cert.pem 的路径>"
+```
+
+本地 CA 证书位于 `ca/` 下。在任何你想经代理转发的进程里信任它即可；ccwatcher 只解密所配置的 relay
+主机，其余 CONNECT 目标一律作为不透明隧道透传。
+
+## 输出
+
+每个请求会记录两份，位于 `logs/` 下：
+
+- `ccwatcher-<日期>.jsonl` —— 每次连接关闭一条结构化事件，供工具消费。
+- `ccwatcher-<日期>.log` —— 每次连接一行人类可读记录。
+
+每个连接都会得到一个描述流结束方式的**判定（verdict）**：
+
+| verdict | 含义 |
+| --- | --- |
+| `clean_stop:<reason>` | 以 `message_stop` 正常结束（`end_turn`、`tool_use` 等） |
+| `truncated_no_stop` | 流体结束但没有 `message_stop`——即静默断流 |
+| `stalled_then_close` | 空闲超过卡顿阈值后 FIN |
+| `stalled_then_reset` | 空闲后收到 TCP RST |
+| `server_reset` | 上游发来 TCP RST |
+| `timeout` | 请求超时 |
+| `sse_error:<type>` | 收到 SSE `error` 事件 |
+| `http_error:<code>` | 非 2xx HTTP 状态（401/403/429/5xx 等） |
+| `client_closed_first` | 服务端还没结束，客户端先挂断 |
+| `upstream_error` | 代理无法完成上游请求 |
+
+`--analyze` 会把这些判定按当天日志汇总，并对 HTTP 错误响应分组，让规律一目了然——连续的 502/504 指向
+relay/网关，429 指向限流，401/403 指向鉴权。
+
+## 目录结构
+
+```
+cmd/ccwatcher/main.go      启动接线：flag 解析、进程编排
+internal/
+  config/                  配置与 relay 目标解析
+  certs/                   本地 CA + 自愈 leaf 证书管理
+  logx/                    双写 .jsonl + 人类可读 .log
+  diag/                    SSE 解析、tool_use 追踪、verdict 分类
+  proxy/                   CONNECT 代理：路由、TLS 终结、转发、日志、
+                           空闲卡顿监视、带外可达性探测
+  report/                  --analyze 报告生成
+```
+
+## 安全说明
+
+- ccwatcher 按设计对 relay 主机做本地中间人。请把生成的 `ca/` 私钥留在自己机器上；任何信任它的东西都会
+  信任 ccwatcher 签发的证书。
+- 代理仅绑定 `127.0.0.1` 且无鉴权——它只应在你自己的机器上处理你自己的流量，不要暴露到网络上。
+- 日志可能包含请求/响应元数据，分享前请先检查。
+
+## 许可证
+
+MIT —— 见 [../LICENSE](../LICENSE)。
