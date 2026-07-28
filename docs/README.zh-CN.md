@@ -50,7 +50,8 @@ ccwatcher --analyze                  # 从当天日志打印报告后退出
 | `--target-port` | `MON_TARGET_PORT` | `443` | relay 端口（覆盖 `--target` 里带的端口） |
 | `--port` | `MON_PORT` | `8888` | 本地代理监听端口 |
 | `--stall-ms` | `MON_STALL_MS` | `15000` | 判定为卡顿的空闲间隔（毫秒） |
-| `--probe-ms` | `MON_PROBE_MS` | `5000` | 健康探测间隔（毫秒） |
+| `--probe` | `MON_PROBE` | `false` | 是否启用带外可达性探测（默认关闭） |
+| `--probe-ms` | `MON_PROBE_MS` | `5000` | 健康探测间隔（毫秒，仅在 `--probe` 开启时生效） |
 | `--body` | `MON_BODY` | `full` | 请求/响应体记录量：`full` 或 `meta` |
 | `--log-dir` | `MON_LOG_DIR` | `./logs` | 日志写入目录 |
 | `--env-file` | — | `.env` | 启动时加载的 dotenv 文件 |
