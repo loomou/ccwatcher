@@ -81,6 +81,24 @@ Each connection gets a **verdict** describing how the stream ended:
 patterns stand out — a run of 502/504 points at the relay/gateway, 429 at rate
 limiting, 401/403 at auth.
 
+### Body capture and `MON_BODY`
+
+`MON_BODY` controls how much request/response body ends up in the log (default
+`full`):
+
+- `full` — record the head of both the decrypted **request** body (`reqSample`, up
+  to 8 KB) and the response body (`bodySample`, last 4 KB). The request head holds
+  the `system` prompt, the start of the conversation, and the tool definitions Claude
+  Code sends on each `/v1/messages` call.
+- `meta` — record no request body, and only capture a short leading slice of a
+  response body when the relay returns an HTTP error (the error JSON is the useful
+  part).
+
+Because `full` writes the decrypted system prompt and conversation to
+`ccwatcher-<date>.jsonl`, treat the `logs/` directory as sensitive. Set
+`MON_BODY=meta` if you only need the stream verdicts and don't want prompt contents
+on disk.
+
 ## Project layout
 
 ```

@@ -73,6 +73,18 @@ $env:NODE_EXTRA_CA_CERTS = "<ca/ca-cert.pem 的路径>"
 `--analyze` 会把这些判定按当天日志汇总，并对 HTTP 错误响应分组，让规律一目了然——连续的 502/504 指向
 relay/网关，429 指向限流，401/403 指向鉴权。
 
+### 请求体捕获与 `MON_BODY`
+
+`MON_BODY` 控制日志中记录多少请求/响应体（默认 `full`）：
+
+- `full` —— 记录解密后的**请求**体开头（`reqSample`，最多 8 KB）和响应体（`bodySample`，
+  最后 4 KB）。请求体开头包含 Claude Code 每次 `/v1/messages` 调用发送的 `system` 系统提示词、
+  对话开头以及工具定义。
+- `meta` —— 不记录请求体，只有当 relay 返回 HTTP 错误时才截取响应体开头的一小段（错误 JSON 是有用的部分）。
+
+由于 `full` 会把解密后的系统提示词和对话内容写入 `ccwatcher-<日期>.jsonl`，请把 `logs/` 目录视为敏感数据。
+如果你只需要流的判定结果、不想让提示词内容落盘，设置 `MON_BODY=meta`。
+
 ## 目录结构
 
 ```

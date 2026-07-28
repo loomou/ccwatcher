@@ -7,6 +7,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -124,9 +125,32 @@ func (p *Proxy) handleRequest(client net.Conn, req *http.Request) bool {
 		stat.SSE = &diag.SSEState{}
 	}
 
+	// Read the request body so we can both forward it and record it. This is the
+	// decrypted plaintext of what the client sent upstream (for /v1/messages, that
+	// includes the system prompt, messages, and tool definitions). We buffer it
+	// fully, then hand the relay a fresh reader over the same bytes. Requests here
+	// are bounded by the relay/upstream body limits, so buffering is safe.
+	var reqBody []byte
+	if req.Body != nil {
+		reqBody, _ = io.ReadAll(req.Body)
+		req.Body.Close()
+	}
+	stat.BytesUp = int64(len(reqBody))
+
+	// Capture the request body when full-body logging is on. Cap it so a large
+	// context or tool-result payload can't blow up the log line; keep the head,
+	// which holds the system prompt and the start of the conversation.
+	if p.Cfg.BodyMode == "full" && len(reqBody) > 0 {
+		s := string(reqBody)
+		if len(s) > 8000 {
+			s = s[:8000]
+		}
+		stat.ReqSample = s
+	}
+
 	// Build the upstream request to the real relay over normal TLS.
 	upURL := fmt.Sprintf("https://%s:%d%s", p.Cfg.Target, p.Cfg.TargetPrt, req.URL.RequestURI())
-	upReq, err := http.NewRequest(req.Method, upURL, req.Body)
+	upReq, err := http.NewRequest(req.Method, upURL, bytes.NewReader(reqBody))
 	if err != nil {
 		return false
 	}
@@ -287,6 +311,9 @@ func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
 	}
 	if stat.BodySample != "" {
 		m["bodySample"] = stat.BodySample
+	}
+	if stat.ReqSample != "" {
+		m["reqSample"] = stat.ReqSample
 	}
 	p.Log.Event(m)
 

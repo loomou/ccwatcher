@@ -31,6 +31,7 @@ type ConnStat struct {
 	IsStream   bool
 	Verdict    string
 	BodySample string
+	ReqSample  string
 }
 
 // Classify turns the observed facts of one connection into a verdict code.
