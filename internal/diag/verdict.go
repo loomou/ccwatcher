@@ -83,6 +83,18 @@ func (c *ConnStat) Classify() string {
 		// A stream that stalled then recovered and finished cleanly still counts
 		// as clean, so check for a proper stop first.
 		if c.SSE.GotStop && c.SSE.StopReason != "" {
+			// A relay that mis-reads the upstream stream (Kiro-Go #145/#146) can
+			// forge a clean message_stop+end_turn after delivering no real answer,
+			// or after splitting a tool call so its arguments don't parse. These
+			// look "clean" by stop_reason alone, so inspect the payload: a normal
+			// end_turn that carried neither answer text nor a tool call — only
+			// thinking, or nothing — is the fingerprint of a forged completion.
+			if c.SSE.AnyToolArgsInvalid() {
+				return "tool_args_incomplete"
+			}
+			if c.SSE.StopReason == "end_turn" && !c.SSE.HasAnswer() {
+				return "stop_no_answer"
+			}
 			return "clean_stop:" + c.SSE.StopReason
 		}
 		// A long idle gap before the end is the more specific, more useful signal
@@ -113,6 +125,10 @@ func VerdictZH(verdict string) (icon, label, cause string) {
 			return "✔", "正常(触顶)", "回答完整，但达到输出长度上限，可调大 max_tokens"
 		}
 		return "✔", "正常", "回答完整收尾（stop_reason=" + reason + "）"
+	case verdict == "stop_no_answer":
+		return "⚠", "疑似断流·假收尾", "流带了结束事件(end_turn)却只有思考、没有正文也没有工具调用——中转可能把上游截断的流伪造成了正常收尾(Kiro-Go #146)"
+	case verdict == "tool_args_incomplete":
+		return "⚠", "疑似断流·工具参数残缺", "工具调用带了非空参数但 JSON 解析失败——中转可能把工具参数流拆断或截断了(Kiro-Go #145)"
 	case verdict == "count_tokens_ok":
 		return "✔", "计数正常", "count_tokens 正常返回——这是 Claude Code 判断是否自动压缩的依据"
 	case verdict == "count_tokens_incomplete":

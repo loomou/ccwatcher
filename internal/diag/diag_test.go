@@ -18,12 +18,15 @@ func feedChunks(chunks ...string) *SSEState {
 func TestSSE_CleanStop(t *testing.T) {
 	s := feedChunks(
 		"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
-		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
 		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
 		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 	)
 	if !s.GotStop {
 		t.Fatalf("expected GotStop=true")
+	}
+	if !s.GotText {
+		t.Fatalf("expected GotText=true (text_delta carried real answer)")
 	}
 	if s.StopReason != "end_turn" {
 		t.Fatalf("expected StopReason=end_turn, got %q", s.StopReason)
@@ -232,5 +235,85 @@ func TestClassify_CountTokensNotTruncated(t *testing.T) {
 	c = &ConnStat{IsCountTokens: true, Status: 429, ClosedBy: "server"}
 	if v := c.Classify(); v != "http_error:429" {
 		t.Fatalf("expected http_error:429, got %q", v)
+	}
+}
+
+// stop_no_answer: the Kiro-Go #146 fingerprint. The relay forged a clean
+// message_stop+end_turn after shipping only "thinking" — no answer text, no
+// tool call. A stop_reason alone says "clean"; the empty payload says otherwise.
+func TestClassify_StopNoAnswer(t *testing.T) {
+	s := feedChunks(
+		"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm...\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.GotThinking {
+		t.Fatalf("expected GotThinking=true")
+	}
+	if s.GotText {
+		t.Fatalf("expected GotText=false (only thinking was sent)")
+	}
+	if s.HasAnswer() {
+		t.Fatalf("expected HasAnswer=false (no text, no tool call)")
+	}
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "stop_no_answer" {
+		t.Fatalf("expected stop_no_answer, got %q", v)
+	}
+}
+
+// A clean end_turn that carried a tool call (but no text) is a real answer:
+// the tool call is the deliverable, so it must NOT be flagged stop_no_answer.
+func TestClassify_ToolCallCountsAsAnswer(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"Bash\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.HasAnswer() {
+		t.Fatalf("expected HasAnswer=true (a tool call was delivered)")
+	}
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "clean_stop:tool_use" {
+		t.Fatalf("expected clean_stop:tool_use, got %q", v)
+	}
+}
+
+// tool_args_incomplete: the Kiro-Go #145 fingerprint. A tool call arrived with
+// non-empty arguments that don't parse as JSON — the relay split or truncated
+// the argument stream, so the client can't run the tool with the intended input.
+func TestClassify_ToolArgsIncomplete(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"Write\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.AnyToolArgsInvalid() {
+		t.Fatalf("expected AnyToolArgsInvalid=true (partial JSON args)")
+	}
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "tool_args_incomplete" {
+		t.Fatalf("expected tool_args_incomplete, got %q", v)
+	}
+}
+
+// A tool call with well-formed arguments must not be flagged as incomplete.
+func TestClassify_ToolArgsValidIsClean(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"Write\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.AnyToolArgsInvalid() {
+		t.Fatalf("expected AnyToolArgsInvalid=false (args are valid JSON)")
+	}
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "clean_stop:tool_use" {
+		t.Fatalf("expected clean_stop:tool_use, got %q", v)
 	}
 }

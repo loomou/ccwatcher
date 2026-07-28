@@ -33,6 +33,15 @@ type SSEState struct {
 	CacheCreateTokens int
 	GotUsage          bool
 
+	// Content-block presence, tracked to tell a real answer from an empty one. A
+	// relay that mis-reads the upstream stream (see Kiro-Go #145/#146) can forge a
+	// clean message_stop after shipping only "thinking" and no actual answer text.
+	// GotText means a text content block carried non-whitespace text; GotThinking
+	// means a thinking/reasoning block carried content. HasAnswer() combines text
+	// with tool calls to decide whether the turn actually delivered anything.
+	GotText     bool
+	GotThinking bool
+
 	// tool_use tracking: a content_block_start with type "tool_use" names the
 	// tool; its arguments stream in as input_json_delta chunks on the same index.
 	// We keep them keyed by block index so we can report, per tool call, the name
@@ -53,6 +62,18 @@ type ToolCall struct {
 func (t *ToolCall) ArgsEmpty() bool {
 	s := strings.TrimSpace(t.args.String())
 	return s == "" || s == "{}"
+}
+
+// ArgsInvalid reports whether the tool carried non-empty arguments that do not
+// parse as JSON — the fingerprint of a relay that split or truncated a tool
+// call's argument stream (Kiro-Go #145). Empty args are not "invalid" (that is
+// ArgsEmpty's job); only a non-empty blob that fails to unmarshal counts.
+func (t *ToolCall) ArgsInvalid() bool {
+	s := strings.TrimSpace(t.args.String())
+	if s == "" || s == "{}" {
+		return false
+	}
+	return !json.Valid([]byte(s))
 }
 
 // Args returns the accumulated raw argument text (for tests and diagnostics).
@@ -99,9 +120,10 @@ func (s *SSEState) parseLine(line string) {
 		t, _ := j["type"].(string)
 		switch t {
 		case "content_block_start":
-			// A tool_use block names the tool; record it by its block index.
 			if cb, ok := j["content_block"].(map[string]any); ok {
-				if bt, _ := cb["type"].(string); bt == "tool_use" {
+				switch bt, _ := cb["type"].(string); bt {
+				case "tool_use":
+					// A tool_use block names the tool; record it by its block index.
 					idx := toInt(j["index"])
 					name, _ := cb["name"].(string)
 					tc := &ToolCall{Name: name}
@@ -116,17 +138,32 @@ func (s *SSEState) parseLine(line string) {
 					}
 					s.Tools[idx] = tc
 					s.ToolOrder = append(s.ToolOrder, idx)
+				case "text":
+					// A text block may carry its opening text inline at start.
+					if txt, _ := cb["text"].(string); strings.TrimSpace(txt) != "" {
+						s.GotText = true
+					}
+				case "thinking", "redacted_thinking":
+					s.GotThinking = true
 				}
 			}
 		case "content_block_delta":
-			// input_json_delta streams the tool arguments; append to that block.
 			if d, ok := j["delta"].(map[string]any); ok {
-				if dt, _ := d["type"].(string); dt == "input_json_delta" {
+				switch dt, _ := d["type"].(string); dt {
+				case "input_json_delta":
+					// Streams the tool arguments; append to that block.
 					if pj, ok := d["partial_json"].(string); ok {
 						if tc := s.Tools[toInt(j["index"])]; tc != nil {
 							tc.args.WriteString(pj)
 						}
 					}
+				case "text_delta":
+					// Real answer text. Non-whitespace means the turn delivered content.
+					if txt, _ := d["text"].(string); strings.TrimSpace(txt) != "" {
+						s.GotText = true
+					}
+				case "thinking_delta", "signature_delta":
+					s.GotThinking = true
 				}
 			}
 		}
@@ -245,6 +282,28 @@ func (s *SSEState) TokenSummary() string {
 		parts = append(parts, fmt.Sprintf("缓存写%d", s.CacheCreateTokens))
 	}
 	return strings.Join(parts, " ")
+}
+
+// HasAnswer reports whether the stream actually delivered something a client can
+// use: real answer text or at least one tool call. Thinking-only does not count.
+// A stream that ends "cleanly" (message_stop) but has no answer is the fingerprint
+// of a relay forging a completion after mis-reading the upstream stream (Kiro-Go
+// #146): it shipped the reasoning but dropped the answer, then faked end_turn.
+func (s *SSEState) HasAnswer() bool {
+	return s.GotText || len(s.ToolOrder) > 0
+}
+
+// AnyToolArgsInvalid reports whether any tool call carried non-empty arguments
+// that fail to parse as JSON — the fingerprint of a relay that split or truncated
+// a tool call's argument stream (Kiro-Go #145), leaving the client unable to run
+// the tool with the intended input.
+func (s *SSEState) AnyToolArgsInvalid() bool {
+	for _, idx := range s.ToolOrder {
+		if tc := s.Tools[idx]; tc != nil && tc.ArgsInvalid() {
+			return true
+		}
+	}
+	return false
 }
 
 // ToolSummary returns a compact, human-readable description of the tool calls

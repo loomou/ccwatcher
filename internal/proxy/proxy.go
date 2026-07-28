@@ -314,10 +314,13 @@ func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
 	}
 	if stat.SSE != nil {
 		sseMap := map[string]any{
-			"events":     stat.SSE.Events,
-			"lastType":   stat.SSE.LastType,
-			"gotStop":    stat.SSE.GotStop,
-			"stopReason": stat.SSE.StopReason,
+			"events":      stat.SSE.Events,
+			"lastType":    stat.SSE.LastType,
+			"gotStop":     stat.SSE.GotStop,
+			"stopReason":  stat.SSE.StopReason,
+			"gotText":     stat.SSE.GotText,
+			"gotThinking": stat.SSE.GotThinking,
+			"hasAnswer":   stat.SSE.HasAnswer(),
 		}
 		if tools := stat.SSE.ToolList(); len(tools) > 0 {
 			sseMap["tools"] = tools

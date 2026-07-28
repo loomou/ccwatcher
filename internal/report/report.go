@@ -36,11 +36,14 @@ type logEvent struct {
 }
 
 type sseLogView struct {
-	Events     int          `json:"events"`
-	LastType   string       `json:"lastType"`
-	GotStop    bool         `json:"gotStop"`
-	StopReason string       `json:"stopReason"`
-	Usage      *usageLogView `json:"usage"`
+	Events      int           `json:"events"`
+	LastType    string        `json:"lastType"`
+	GotStop     bool          `json:"gotStop"`
+	StopReason  string        `json:"stopReason"`
+	GotText     bool          `json:"gotText"`
+	GotThinking bool          `json:"gotThinking"`
+	HasAnswer   bool          `json:"hasAnswer"`
+	Usage       *usageLogView `json:"usage"`
 }
 
 type usageLogView struct {
@@ -230,6 +233,8 @@ func Run(logDir string, args []string) {
 			strings.Contains(c.Verdict, "error") ||
 			strings.Contains(c.Verdict, "truncated") ||
 			strings.Contains(c.Verdict, "stalled") ||
+			c.Verdict == "stop_no_answer" ||
+			c.Verdict == "tool_args_incomplete" ||
 			(c.SSE != nil && c.SSE.Events > 0 && !c.SSE.GotStop) ||
 			(c.ClosedBy == "server" && c.BytesDown < 200)
 		if bad {
@@ -306,6 +311,8 @@ func Run(logDir string, args []string) {
 
 	fmt.Printf("\n--- reading the verdicts ---\n")
 	fmt.Println("  truncated_no_stop                 : relay ENDED the SSE stream with no message_stop — silent 断流, the relay's fault.")
+	fmt.Println("  stop_no_answer                    : relay sent a clean end_turn but delivered only thinking, no answer text or tool call — a likely FORGED completion (Kiro-Go #146). Suspect 断流 disguised as success.")
+	fmt.Println("  tool_args_incomplete              : a tool call's non-empty arguments failed to parse as JSON — relay split/truncated the tool stream (Kiro-Go #145).")
 	fmt.Println("  clean_stop:end_turn               : normal, complete response (relay sent a proper stop_reason).")
 	fmt.Println("  clean_stop:max_tokens             : hit the output token cap — not a disconnect, raise max_tokens.")
 	fmt.Println("  sse_error:<type>                  : relay sent an explicit SSE error event (see bodySample).")
