@@ -9,6 +9,12 @@
 # Runtime logs
 /logs/
 
+# Local dotenv config (may hold the relay host, tokens, base URL) — keep it local.
+# The committed template is .env.example.
+/.env
+/.env.*
+!/.env.example
+
 # Go
 *.test
 *.out

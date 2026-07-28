@@ -31,6 +31,14 @@ type ConnStat struct {
 	IsStream   bool
 	Verdict    string
 	BodySample string
+	ReqSample  string
+
+	// count_tokens endpoint: a POST /v1/messages/count_tokens returns a plain
+	// {"input_tokens": N} JSON body (not an SSE stream). N is what Claude Code
+	// asks the relay for when deciding whether the context is full enough to
+	// auto-compact, so we record it separately from streaming usage.
+	IsCountTokens bool
+	CountTokens   int
 }
 
 // Classify turns the observed facts of one connection into a verdict code.
@@ -44,6 +52,19 @@ func (c *ConnStat) Classify() string {
 	// a clean or merely-truncated stream.
 	if c.Status >= 400 {
 		return "http_error:" + strconv.Itoa(c.Status)
+	}
+	// count_tokens is a plain request/response, not a stream: a 2xx with a body
+	// is a complete answer. It must never fall through to the stream-shape checks
+	// below, which would otherwise flag it as truncated_no_stop for lacking a
+	// message_stop it was never going to send.
+	if c.IsCountTokens {
+		if c.UpstrEnded || c.CountTokens > 0 {
+			return "count_tokens_ok"
+		}
+		if c.ClosedBy == "client" {
+			return "client_closed_first"
+		}
+		return "count_tokens_incomplete"
 	}
 	if c.ClosedBy == "client" && !c.UpstrEnded {
 		return "client_closed_first"
@@ -92,6 +113,10 @@ func VerdictZH(verdict string) (icon, label, cause string) {
 			return "✔", "正常(触顶)", "回答完整，但达到输出长度上限，可调大 max_tokens"
 		}
 		return "✔", "正常", "回答完整收尾（stop_reason=" + reason + "）"
+	case verdict == "count_tokens_ok":
+		return "✔", "计数正常", "count_tokens 正常返回——这是 Claude Code 判断是否自动压缩的依据"
+	case verdict == "count_tokens_incomplete":
+		return "✖", "计数未完成", "count_tokens 响应未拿到 input_tokens——计数缺失会影响自动压缩判断"
 	case verdict == "truncated_no_stop":
 		return "✖", "断流·中转截断", "中转提前结束了数据流，没发结束事件——中转的问题"
 	case verdict == "stalled_then_close":

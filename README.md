@@ -42,7 +42,30 @@ ccwatcher --no-claude                # proxy only (set the two env vars yourself
 ccwatcher --analyze                  # print a report from today's log and exit
 ```
 
+### Configuration
+
+Every tunable can be set three ways. Precedence, highest first:
+
+1. a command-line flag,
+2. an environment variable,
+3. a value in a `.env` file (real environment variables win over the file).
+
+| flag | env var | default | meaning |
+| --- | --- | --- | --- |
+| `--target` | `MON_TARGET` / `ANTHROPIC_BASE_URL` | — | relay host (`host`, `host:port`, or a URL) |
+| `--target-port` | `MON_TARGET_PORT` | `443` | relay port (overrides a port from `--target`) |
+| `--port` | `MON_PORT` | `8888` | local proxy listen port |
+| `--stall-ms` | `MON_STALL_MS` | `15000` | idle gap that counts as a stall |
+| `--probe-ms` | `MON_PROBE_MS` | `5000` | health-probe interval |
+| `--body` | `MON_BODY` | `full` | body capture: `full` or `meta` |
+| `--log-dir` | `MON_LOG_DIR` | `./logs` | where logs are written |
+| `--env-file` | — | `.env` | dotenv file to load at startup |
+
 Target precedence: `--target` flag > `MON_TARGET` env > `ANTHROPIC_BASE_URL`.
+
+Copy `.env.example` to `.env` and fill in what you need — a `.env` in the working
+directory is loaded automatically. Because it typically holds the relay host and
+other local settings, `.env` is gitignored; commit `.env.example` instead.
 
 With `--no-claude`, point your own shell at the proxy:
 
@@ -76,10 +99,56 @@ Each connection gets a **verdict** describing how the stream ended:
 | `http_error:<code>` | non-2xx HTTP status (401/403/429/5xx ...) |
 | `client_closed_first` | the client hung up before the server finished |
 | `upstream_error` | the proxy couldn't complete the upstream request |
+| `count_tokens_ok` | a `/v1/messages/count_tokens` request returned normally |
+| `count_tokens_incomplete` | a count_tokens request ended without an `input_tokens` count |
 
 `--analyze` aggregates these across a day's log and groups HTTP-error responses so
 patterns stand out — a run of 502/504 points at the relay/gateway, 429 at rate
 limiting, 401/403 at auth.
+
+### Token usage
+
+For each `/v1/messages` stream, ccwatcher reads the token counts straight off the
+wire — `message_start` carries the input and cache counts, `message_delta` carries
+the running output count. They appear in three places:
+
+- the human-readable `.log` line, e.g. `token[输入1200 输出48 缓存读3000]`;
+- the `.jsonl` event, under `sse.usage` (`inputTokens`, `outputTokens`,
+  `cacheReadTokens`, `cacheCreateTokens`);
+- the `--analyze` report, summed across the day into a **token usage** section.
+
+Counts come from the relay's own SSE response, so a truncated stream reports the
+most it acknowledged before the cut, and an error response reports nothing.
+
+### count_tokens
+
+`POST /v1/messages/count_tokens` is how Claude Code asks the relay for the current
+context size to decide whether to auto-compact. It shares the `/v1/messages` prefix
+but is a plain `{"input_tokens": N}` JSON response, not an SSE stream, so ccwatcher
+handles it separately: it is never parsed as a stream and never misjudged as a
+`truncated_no_stop` disconnect for lacking a `message_stop`. The returned `N` is
+recorded as a structured `countTokens` field in the `.jsonl` event, shown as
+`计数=N` on the human-readable line, and summarized (max/avg) under a **count_tokens
+requests** section by `--analyze`. If this count looks far below the real context
+size, that is a lead for "auto-compaction never fires".
+
+### Body capture and `MON_BODY`
+
+`MON_BODY` controls how much request/response body ends up in the log (default
+`full`):
+
+- `full` — record the head of both the decrypted **request** body (`reqSample`, up
+  to 8 KB) and the response body (`bodySample`, last 4 KB). The request head holds
+  the `system` prompt, the start of the conversation, and the tool definitions Claude
+  Code sends on each `/v1/messages` call.
+- `meta` — record no request body, and only capture a short leading slice of a
+  response body when the relay returns an HTTP error (the error JSON is the useful
+  part).
+
+Because `full` writes the decrypted system prompt and conversation to
+`ccwatcher-<date>.jsonl`, treat the `logs/` directory as sensitive. Set
+`MON_BODY=meta` if you only need the stream verdicts and don't want prompt contents
+on disk.
 
 ## Project layout
 

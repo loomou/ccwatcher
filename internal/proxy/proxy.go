@@ -7,6 +7,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -113,20 +114,51 @@ func (p *Proxy) handleDecrypt(client net.Conn) {
 func (p *Proxy) handleRequest(client net.Conn, req *http.Request) bool {
 	id := p.nextID()
 	start := time.Now()
+	// Classify the endpoint precisely. count_tokens shares the /v1/messages
+	// prefix but is a plain JSON request/response, not an SSE stream — treating it
+	// as a stream would flag every count as a truncated_no_stop 断流. Check it
+	// first, and only treat the true streaming endpoint as a stream.
+	path := req.URL.Path
+	isCount := strings.HasSuffix(path, "/v1/messages/count_tokens") ||
+		strings.HasSuffix(path, "/messages/count_tokens")
 	stat := &diag.ConnStat{
-		ID:       id,
-		Host:     p.Cfg.Target,
-		Method:   req.Method,
-		Path:     req.URL.Path,
-		IsStream: strings.Contains(req.URL.Path, "/v1/messages"),
+		ID:            id,
+		Host:          p.Cfg.Target,
+		Method:        req.Method,
+		Path:          path,
+		IsCountTokens: isCount,
+		IsStream:      !isCount && strings.Contains(path, "/v1/messages"),
 	}
 	if stat.IsStream {
 		stat.SSE = &diag.SSEState{}
 	}
 
+	// Read the request body so we can both forward it and record it. This is the
+	// decrypted plaintext of what the client sent upstream (for /v1/messages, that
+	// includes the system prompt, messages, and tool definitions). We buffer it
+	// fully, then hand the relay a fresh reader over the same bytes. Requests here
+	// are bounded by the relay/upstream body limits, so buffering is safe.
+	var reqBody []byte
+	if req.Body != nil {
+		reqBody, _ = io.ReadAll(req.Body)
+		req.Body.Close()
+	}
+	stat.BytesUp = int64(len(reqBody))
+
+	// Capture the request body when full-body logging is on. Cap it so a large
+	// context or tool-result payload can't blow up the log line; keep the head,
+	// which holds the system prompt and the start of the conversation.
+	if p.Cfg.BodyMode == "full" && len(reqBody) > 0 {
+		s := string(reqBody)
+		if len(s) > 8000 {
+			s = s[:8000]
+		}
+		stat.ReqSample = s
+	}
+
 	// Build the upstream request to the real relay over normal TLS.
 	upURL := fmt.Sprintf("https://%s:%d%s", p.Cfg.Target, p.Cfg.TargetPrt, req.URL.RequestURI())
-	upReq, err := http.NewRequest(req.Method, upURL, req.Body)
+	upReq, err := http.NewRequest(req.Method, upURL, bytes.NewReader(reqBody))
 	if err != nil {
 		return false
 	}
@@ -198,11 +230,12 @@ func (p *Proxy) handleRequest(client net.Conn, req *http.Request) bool {
 			if stat.IsStream && stat.SSE != nil {
 				stat.SSE.Feed(string(chunk))
 			}
-			// Capture the body when full-body logging is on, or whenever the relay
+			// Capture the body when full-body logging is on, whenever the relay
 			// returned an HTTP error — the error JSON (e.g. {"type":"error",...}) is
-			// the most useful thing to see, and it's small. Cap the error capture so
-			// a huge error page can't blow up memory.
-			if p.Cfg.BodyMode == "full" || (stat.Status >= 400 && bodyBuf.Len() < 8*1024) {
+			// the most useful thing to see, and it's small — or for a count_tokens
+			// response, whose tiny {"input_tokens":N} body we parse below regardless
+			// of body mode. Cap the capture so a huge page can't blow up memory.
+			if p.Cfg.BodyMode == "full" || stat.IsCountTokens || (stat.Status >= 400 && bodyBuf.Len() < 8*1024) {
 				bodyBuf.Write(chunk)
 			}
 			if _, werr := client.Write(chunk); werr != nil {
@@ -224,6 +257,12 @@ func (p *Proxy) handleRequest(client net.Conn, req *http.Request) bool {
 			}
 			break
 		}
+	}
+
+	// For a count_tokens response, extract the input_tokens the relay returned.
+	// Its body is the small {"input_tokens":N} JSON we always buffered above.
+	if stat.IsCountTokens && stat.Status < 400 {
+		stat.CountTokens = diag.ParseCountTokens(bodyBuf.String())
 	}
 
 	if p.Cfg.BodyMode == "full" {
@@ -283,10 +322,24 @@ func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
 		if tools := stat.SSE.ToolList(); len(tools) > 0 {
 			sseMap["tools"] = tools
 		}
+		if stat.SSE.GotUsage {
+			sseMap["usage"] = map[string]any{
+				"inputTokens":       stat.SSE.InputTokens,
+				"outputTokens":      stat.SSE.OutputTokens,
+				"cacheReadTokens":   stat.SSE.CacheReadTokens,
+				"cacheCreateTokens": stat.SSE.CacheCreateTokens,
+			}
+		}
 		m["sse"] = sseMap
+	}
+	if stat.IsCountTokens {
+		m["countTokens"] = stat.CountTokens
 	}
 	if stat.BodySample != "" {
 		m["bodySample"] = stat.BodySample
+	}
+	if stat.ReqSample != "" {
+		m["reqSample"] = stat.ReqSample
 	}
 	p.Log.Event(m)
 
@@ -306,6 +359,12 @@ func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
 		if tools := stat.SSE.ToolSummary(); tools != "" {
 			detail += fmt.Sprintf("，工具调用=[%s]", tools)
 		}
+		if toks := stat.SSE.TokenSummary(); toks != "" {
+			detail += fmt.Sprintf("，token[%s]", toks)
+		}
+	}
+	if stat.IsCountTokens && stat.CountTokens > 0 {
+		detail += fmt.Sprintf("，计数=%d", stat.CountTokens)
 	}
 	line := fmt.Sprintf("%s #%d %s  用时%.1fs 收到%.1fKB%s — %s",
 		icon, stat.ID, label, dur, kb, detail, cause)

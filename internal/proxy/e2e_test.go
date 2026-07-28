@@ -168,3 +168,315 @@ func TestEndToEnd_TruncatedNoStop(t *testing.T) {
 		t.Fatalf("expected >=2 sse events parsed, got %v", sseEvents)
 	}
 }
+
+// TestEndToEnd_CapturesRequestBody drives a POST /v1/messages through the same
+// decrypt path and asserts the decrypted request body — which carries the system
+// prompt on the wire — is both counted (bytesUp) and recorded (reqSample) in the
+// log when BodyMode is "full". This is the plaintext upstream capture we added.
+func TestEndToEnd_CapturesRequestBody(t *testing.T) {
+	dir := t.TempDir()
+	orig, _ := os.Getwd()
+	os.Chdir(dir)
+	defer os.Chdir(orig)
+
+	host := "relay.test.local"
+	cp, err := certs.EnsureCerts(host)
+	if err != nil {
+		t.Fatalf("EnsureCerts: %v", err)
+	}
+	leaf, err := tls.LoadX509KeyPair(cp.LeafCert, cp.LeafKey)
+	if err != nil {
+		t.Fatalf("load leaf: %v", err)
+	}
+
+	// Fake upstream: read the full request body, then reply with a clean stop so
+	// the connection classifies normally and we can focus on the request capture.
+	relayLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{leaf}})
+	if err != nil {
+		t.Fatalf("relay listen: %v", err)
+	}
+	defer relayLn.Close()
+	relayPort := relayLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		conn, err := relayLn.Accept()
+		if err != nil {
+			return
+		}
+		br := bufio.NewReader(conn)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		io.ReadAll(req.Body) // consume the forwarded body
+		req.Body.Close()
+		io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+		// message_start carries the input/cache token counts; message_delta carries
+		// the final output count. Both must surface in the log.
+		io.WriteString(conn, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1200,\"cache_read_input_tokens\":3000,\"output_tokens\":1}}}\n\n")
+		io.WriteString(conn, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":48}}\n\n")
+		io.WriteString(conn, "event: message_stop\ndata: {\"type\":\"message_stop\",\"stop_reason\":\"end_turn\"}\n\n")
+		conn.Close()
+	}()
+
+	lg, logPath, err := logx.New(filepath.Join(dir, "logs"))
+	if err != nil {
+		t.Fatalf("logger: %v", err)
+	}
+	defer lg.Close()
+
+	p := &Proxy{
+		Cfg: config.Config{
+			Target: host, TargetPrt: relayPort,
+			StallMS: 60000, ProbeMS: 600000, BodyMode: "full",
+		},
+		Log:    lg,
+		TLSCfg: &tls.Config{Certificates: []tls.Certificate{leaf}},
+	}
+
+	caPEM0, _ := os.ReadFile(cp.CACert)
+	upPool := x509.NewCertPool()
+	upPool.AppendCertsFromPEM(caPEM0)
+	tr := StreamClient.Transport.(*http.Transport)
+	origDial := tr.DialContext
+	origTLS := tr.TLSClientConfig
+	relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, relayAddr)
+	}
+	tr.TLSClientConfig = &tls.Config{RootCAs: upPool, ServerName: host}
+	defer func() { tr.DialContext = origDial; tr.TLSClientConfig = origTLS }()
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	defer proxyLn.Close()
+	srv := &http.Server{Handler: p}
+	go srv.Serve(proxyLn)
+	defer srv.Close()
+	proxyPort := proxyLn.Addr().(*net.TCPAddr).Port
+
+	caPEM, _ := os.ReadFile(cp.CACert)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+
+	raw, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", proxyPort))
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer raw.Close()
+	fmt.Fprintf(raw, "CONNECT %s:%d HTTP/1.1\r\nHost: %s\r\n\r\n", host, relayPort, host)
+	br := bufio.NewReader(raw)
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read connect resp: %v", err)
+		}
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+
+	tc := tls.Client(raw, &tls.Config{ServerName: host, RootCAs: pool})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("client tls handshake: %v", err)
+	}
+	// A minimal Messages API request whose system field is the marker we look for.
+	marker := "you-are-a-test-system-prompt"
+	body := fmt.Sprintf(`{"model":"claude","system":"%s","messages":[{"role":"user","content":"hi"}]}`, marker)
+	fmt.Fprintf(tc, "POST /v1/messages HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		host, len(body), body)
+	io.ReadAll(tc)
+
+	lg.Sync()
+	time.Sleep(150 * time.Millisecond)
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	var reqSample string
+	var bytesUp float64
+	var usage map[string]any
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) != nil {
+			continue
+		}
+		if m["event"] == "conn_close" {
+			reqSample, _ = m["reqSample"].(string)
+			bytesUp, _ = m["bytesUp"].(float64)
+			if sse, ok := m["sse"].(map[string]any); ok {
+				usage, _ = sse["usage"].(map[string]any)
+			}
+		}
+	}
+	if int(bytesUp) != len(body) {
+		t.Fatalf("expected bytesUp=%d, got %v", len(body), bytesUp)
+	}
+	if !strings.Contains(reqSample, marker) {
+		t.Fatalf("expected reqSample to contain the system prompt marker %q, got %q", marker, reqSample)
+	}
+	if usage == nil {
+		t.Fatalf("expected sse.usage in the log, got none")
+	}
+	// input from message_start, output from message_delta (the running final value),
+	// cache_read from message_start.
+	if got, _ := usage["inputTokens"].(float64); got != 1200 {
+		t.Fatalf("expected inputTokens=1200, got %v", got)
+	}
+	if got, _ := usage["outputTokens"].(float64); got != 48 {
+		t.Fatalf("expected outputTokens=48 (final from message_delta), got %v", got)
+	}
+	if got, _ := usage["cacheReadTokens"].(float64); got != 3000 {
+		t.Fatalf("expected cacheReadTokens=3000, got %v", got)
+	}
+}
+
+// A POST /v1/messages/count_tokens returns a plain {"input_tokens":N} JSON body,
+// not an SSE stream. It shares the /v1/messages prefix, so this pins the two things
+// that would otherwise go wrong: it must NOT be classified as a truncated stream
+// (it never sends message_stop), and its N must land in the log as countTokens —
+// that N is what Claude Code uses to decide whether to auto-compact.
+func TestEndToEnd_CountTokens(t *testing.T) {
+	dir := t.TempDir()
+	orig, _ := os.Getwd()
+	os.Chdir(dir)
+	defer os.Chdir(orig)
+
+	host := "relay.test.local"
+	cp, err := certs.EnsureCerts(host)
+	if err != nil {
+		t.Fatalf("EnsureCerts: %v", err)
+	}
+	leaf, err := tls.LoadX509KeyPair(cp.LeafCert, cp.LeafKey)
+	if err != nil {
+		t.Fatalf("load leaf: %v", err)
+	}
+
+	relayLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{leaf}})
+	if err != nil {
+		t.Fatalf("relay listen: %v", err)
+	}
+	defer relayLn.Close()
+	relayPort := relayLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		conn, err := relayLn.Accept()
+		if err != nil {
+			return
+		}
+		br := bufio.NewReader(conn)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		io.ReadAll(req.Body)
+		req.Body.Close()
+		// A plain JSON count_tokens response — no SSE, no message_stop.
+		payload := `{"input_tokens":152000}`
+		fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			len(payload), payload)
+		conn.Close()
+	}()
+
+	lg, logPath, err := logx.New(filepath.Join(dir, "logs"))
+	if err != nil {
+		t.Fatalf("logger: %v", err)
+	}
+	defer lg.Close()
+
+	p := &Proxy{
+		Cfg: config.Config{
+			Target: host, TargetPrt: relayPort,
+			StallMS: 60000, ProbeMS: 600000, BodyMode: "full",
+		},
+		Log:    lg,
+		TLSCfg: &tls.Config{Certificates: []tls.Certificate{leaf}},
+	}
+
+	caPEM0, _ := os.ReadFile(cp.CACert)
+	upPool := x509.NewCertPool()
+	upPool.AppendCertsFromPEM(caPEM0)
+	tr := StreamClient.Transport.(*http.Transport)
+	origDial := tr.DialContext
+	origTLS := tr.TLSClientConfig
+	relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, relayAddr)
+	}
+	tr.TLSClientConfig = &tls.Config{RootCAs: upPool, ServerName: host}
+	defer func() { tr.DialContext = origDial; tr.TLSClientConfig = origTLS }()
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	defer proxyLn.Close()
+	srv := &http.Server{Handler: p}
+	go srv.Serve(proxyLn)
+	defer srv.Close()
+	proxyPort := proxyLn.Addr().(*net.TCPAddr).Port
+
+	caPEM, _ := os.ReadFile(cp.CACert)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+
+	raw, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", proxyPort))
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer raw.Close()
+	fmt.Fprintf(raw, "CONNECT %s:%d HTTP/1.1\r\nHost: %s\r\n\r\n", host, relayPort, host)
+	br := bufio.NewReader(raw)
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read connect resp: %v", err)
+		}
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+
+	tc := tls.Client(raw, &tls.Config{ServerName: host, RootCAs: pool})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("client tls handshake: %v", err)
+	}
+	body := `{"model":"claude","messages":[{"role":"user","content":"hi"}]}`
+	fmt.Fprintf(tc, "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		host, len(body), body)
+	io.ReadAll(tc)
+
+	lg.Sync()
+	time.Sleep(150 * time.Millisecond)
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	var verdict string
+	var countTokens float64
+	var haveCount bool
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) != nil {
+			continue
+		}
+		if m["event"] == "conn_close" {
+			verdict, _ = m["verdict"].(string)
+			countTokens, haveCount = m["countTokens"].(float64)
+		}
+	}
+	if verdict != "count_tokens_ok" {
+		t.Fatalf("expected count_tokens_ok (must NOT be judged a truncated stream), got %q", verdict)
+	}
+	if !haveCount || int(countTokens) != 152000 {
+		t.Fatalf("expected countTokens=152000 in the log, got %v (present=%v)", countTokens, haveCount)
+	}
+}

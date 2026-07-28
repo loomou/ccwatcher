@@ -51,11 +51,25 @@ func main() {
 	rawArgs := os.Args[1:]
 
 	// Parse our own flags and strip them out; whatever remains is passed through
-	// to claude. Supports "--target host", "--target=host", "--no-claude", and
-	// "--analyze".
+	// to claude. Each tunable has both a "--flag value" and a "--flag=value" form.
+	// The boolean --no-claude/--analyze take no value; --env-file names a dotenv
+	// file to load (default ".env" in the working dir). Unrecognized args pass
+	// through to claude untouched.
 	runClaude := true
 	analyze := false
-	flagTarget := ""
+	envFile := ".env"
+	var fl config.Flags
+	// strFlags maps each value-taking flag name to where its value lands.
+	strFlags := map[string]*string{
+		"--target":      &fl.Target,
+		"--port":        &fl.Port,
+		"--target-port": &fl.TargetPrt,
+		"--stall-ms":    &fl.StallMS,
+		"--probe-ms":    &fl.ProbeMS,
+		"--body":        &fl.BodyMode,
+		"--log-dir":     &fl.LogDir,
+		"--env-file":    &envFile,
+	}
 	var passArgs []string
 	for i := 0; i < len(rawArgs); i++ {
 		a := rawArgs[i]
@@ -64,19 +78,38 @@ func main() {
 			analyze = true
 		case a == "--no-claude":
 			runClaude = false
-		case a == "--target":
-			if i+1 < len(rawArgs) {
-				flagTarget = rawArgs[i+1]
-				i++
-			}
-		case strings.HasPrefix(a, "--target="):
-			flagTarget = strings.TrimPrefix(a, "--target=")
 		default:
-			passArgs = append(passArgs, a)
+			// Try "--flag=value" then "--flag value" for every known string flag.
+			matched := false
+			for name, dst := range strFlags {
+				if a == name {
+					if i+1 < len(rawArgs) {
+						*dst = rawArgs[i+1]
+						i++
+					}
+					matched = true
+					break
+				}
+				if strings.HasPrefix(a, name+"=") {
+					*dst = strings.TrimPrefix(a, name+"=")
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				passArgs = append(passArgs, a)
+			}
 		}
 	}
 
-	cfg, src, err := config.Load(flagTarget)
+	// Load .env before resolving config so file values back the env vars. Real
+	// environment variables and explicit flags still win over the file.
+	if err := config.LoadDotEnv(envFile); err != nil {
+		fmt.Fprintf(os.Stderr, "[ccwatcher] env file %s: %v\n", envFile, err)
+		os.Exit(1)
+	}
+
+	cfg, src, err := config.Load(fl)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[ccwatcher] %v\n", err)
 		os.Exit(1)

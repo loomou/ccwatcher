@@ -36,7 +36,29 @@ ccwatcher --no-claude                # 仅代理（两个环境变量自己设�
 ccwatcher --analyze                  # 从当天日志打印报告后退出
 ```
 
+### 配置
+
+每个可调项都有三种设置方式，优先级从高到低：
+
+1. 命令行参数，
+2. 环境变量，
+3. `.env` 文件中的值（真实环境变量优先于文件）。
+
+| 参数 | 环境变量 | 默认值 | 含义 |
+| --- | --- | --- | --- |
+| `--target` | `MON_TARGET` / `ANTHROPIC_BASE_URL` | — | relay 主机（`host`、`host:port` 或 URL） |
+| `--target-port` | `MON_TARGET_PORT` | `443` | relay 端口（覆盖 `--target` 里带的端口） |
+| `--port` | `MON_PORT` | `8888` | 本地代理监听端口 |
+| `--stall-ms` | `MON_STALL_MS` | `15000` | 判定为卡顿的空闲间隔（毫秒） |
+| `--probe-ms` | `MON_PROBE_MS` | `5000` | 健康探测间隔（毫秒） |
+| `--body` | `MON_BODY` | `full` | 请求/响应体记录量：`full` 或 `meta` |
+| `--log-dir` | `MON_LOG_DIR` | `./logs` | 日志写入目录 |
+| `--env-file` | — | `.env` | 启动时加载的 dotenv 文件 |
+
 目标优先级：`--target` 参数 > `MON_TARGET` 环境变量 > `ANTHROPIC_BASE_URL`。
+
+把 `.env.example` 复制为 `.env` 并按需填写——工作目录下的 `.env` 会被自动加载。由于它通常存放
+relay 主机等本地设置，`.env` 已被 gitignore；提交 `.env.example` 即可。
 
 使用 `--no-claude` 时，在自己的终端里指向代理：
 
@@ -69,9 +91,36 @@ $env:NODE_EXTRA_CA_CERTS = "<ca/ca-cert.pem 的路径>"
 | `http_error:<code>` | 非 2xx HTTP 状态（401/403/429/5xx 等） |
 | `client_closed_first` | 服务端还没结束，客户端先挂断 |
 | `upstream_error` | 代理无法完成上游请求 |
+| `count_tokens_ok` | `count_tokens` 正常返回（普通 JSON，非流式，不参与断流判定） |
+| `count_tokens_incomplete` | `count_tokens` 响应未拿到 `input_tokens` |
 
 `--analyze` 会把这些判定按当天日志汇总，并对 HTTP 错误响应分组，让规律一目了然——连续的 502/504 指向
 relay/网关，429 指向限流，401/403 指向鉴权。
+
+### Token 用量
+
+对于流式的 `/v1/messages` 响应，ccwatcher 直接从 SSE 线格式里读出 token 计数：`message_start`
+事件带 `input_tokens` 和缓存计数（`cache_read_input_tokens`、`cache_creation_input_tokens`），
+`message_delta` 事件带累计的 `output_tokens`。这些数值会记录在两处：
+
+- 人类可读日志行的结尾，如 `token[输入1200 输出48 缓存读3000]`；
+- JSONL 事件里 `sse.usage` 对象的 `inputTokens`、`outputTokens`、`cacheReadTokens`、
+  `cacheCreateTokens` 字段。
+
+`--analyze` 会把当天到主机的所有流的 token 汇总，单列一段展示输入、输出、缓存和总量。若某个流在首个
+usage 到达前就被截断，它不计入用量统计。
+
+### 请求体捕获与 `MON_BODY`
+
+`MON_BODY` 控制日志中记录多少请求/响应体（默认 `full`）：
+
+- `full` —— 记录解密后的**请求**体开头（`reqSample`，最多 8 KB）和响应体（`bodySample`，
+  最后 4 KB）。请求体开头包含 Claude Code 每次 `/v1/messages` 调用发送的 `system` 系统提示词、
+  对话开头以及工具定义。
+- `meta` —— 不记录请求体，只有当 relay 返回 HTTP 错误时才截取响应体开头的一小段（错误 JSON 是有用的部分）。
+
+由于 `full` 会把解密后的系统提示词和对话内容写入 `ccwatcher-<日期>.jsonl`，请把 `logs/` 目录视为敏感数据。
+如果你只需要流的判定结果、不想让提示词内容落盘，设置 `MON_BODY=meta`。
 
 ## 目录结构
 
