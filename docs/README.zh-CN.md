@@ -84,6 +84,8 @@ $env:NODE_EXTRA_CA_CERTS = "<ca/ca-cert.pem 的路径>"
 | --- | --- |
 | `clean_stop:<reason>` | 以 `message_stop` 正常结束（`end_turn`、`tool_use` 等） |
 | `truncated_no_stop` | 流体结束但没有 `message_stop`——即静默断流 |
+| `stop_no_answer` | 带了正常的 `end_turn` 结束事件，却只有思考、没有正文也没有工具调用——疑似中转把上游截断的流伪造成了正常收尾（Kiro-Go #146） |
+| `tool_args_incomplete` | 工具调用带了非空参数但 JSON 解析失败——中转可能把工具参数流拆断或截断了（Kiro-Go #145） |
 | `stalled_then_close` | 空闲超过卡顿阈值后 FIN |
 | `stalled_then_reset` | 空闲后收到 TCP RST |
 | `server_reset` | 上游发来 TCP RST |

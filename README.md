@@ -91,6 +91,8 @@ Each connection gets a **verdict** describing how the stream ended:
 | verdict | meaning |
 | --- | --- |
 | `clean_stop:<reason>` | ended with `message_stop` (`end_turn`, `tool_use`, ...) |
+| `stop_no_answer` | clean `end_turn` but only thinking — no answer text or tool call. A likely forged completion where a relay mis-read a truncated upstream stream (Kiro-Go #146) |
+| `tool_args_incomplete` | a tool call's non-empty arguments failed to parse as JSON — relay split/truncated the tool stream (Kiro-Go #145) |
 | `truncated_no_stop` | stream body ended with no `message_stop` — the silent disconnect |
 | `stalled_then_close` | went idle past the stall threshold, then FIN |
 | `stalled_then_reset` | went idle, then TCP RST |
