@@ -99,10 +99,38 @@ Each connection gets a **verdict** describing how the stream ended:
 | `http_error:<code>` | non-2xx HTTP status (401/403/429/5xx ...) |
 | `client_closed_first` | the client hung up before the server finished |
 | `upstream_error` | the proxy couldn't complete the upstream request |
+| `count_tokens_ok` | a `/v1/messages/count_tokens` request returned normally |
+| `count_tokens_incomplete` | a count_tokens request ended without an `input_tokens` count |
 
 `--analyze` aggregates these across a day's log and groups HTTP-error responses so
 patterns stand out — a run of 502/504 points at the relay/gateway, 429 at rate
 limiting, 401/403 at auth.
+
+### Token usage
+
+For each `/v1/messages` stream, ccwatcher reads the token counts straight off the
+wire — `message_start` carries the input and cache counts, `message_delta` carries
+the running output count. They appear in three places:
+
+- the human-readable `.log` line, e.g. `token[输入1200 输出48 缓存读3000]`;
+- the `.jsonl` event, under `sse.usage` (`inputTokens`, `outputTokens`,
+  `cacheReadTokens`, `cacheCreateTokens`);
+- the `--analyze` report, summed across the day into a **token usage** section.
+
+Counts come from the relay's own SSE response, so a truncated stream reports the
+most it acknowledged before the cut, and an error response reports nothing.
+
+### count_tokens
+
+`POST /v1/messages/count_tokens` is how Claude Code asks the relay for the current
+context size to decide whether to auto-compact. It shares the `/v1/messages` prefix
+but is a plain `{"input_tokens": N}` JSON response, not an SSE stream, so ccwatcher
+handles it separately: it is never parsed as a stream and never misjudged as a
+`truncated_no_stop` disconnect for lacking a `message_stop`. The returned `N` is
+recorded as a structured `countTokens` field in the `.jsonl` event, shown as
+`计数=N` on the human-readable line, and summarized (max/avg) under a **count_tokens
+requests** section by `--analyze`. If this count looks far below the real context
+size, that is a lead for "auto-compaction never fires".
 
 ### Body capture and `MON_BODY`
 

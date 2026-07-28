@@ -23,6 +23,16 @@ type SSEState struct {
 	ErrorMsg   string
 	buf        strings.Builder
 
+	// Token usage, read straight off the wire. message_start carries the input
+	// counts (and an initial output count); message_delta carries the running
+	// output count, whose last value is the final total. We keep the max output
+	// seen so a late-truncated stream still reports the most it acknowledged.
+	InputTokens       int
+	OutputTokens      int
+	CacheReadTokens   int
+	CacheCreateTokens int
+	GotUsage          bool
+
 	// tool_use tracking: a content_block_start with type "tool_use" names the
 	// tool; its arguments stream in as input_json_delta chunks on the same index.
 	// We keep them keyed by block index so we can report, per tool call, the name
@@ -85,6 +95,7 @@ func (s *SSEState) parseLine(line string) {
 		if sr := extractStopReason(j); sr != "" {
 			s.StopReason = sr
 		}
+		s.extractUsage(j)
 		t, _ := j["type"].(string)
 		switch t {
 		case "content_block_start":
@@ -154,6 +165,50 @@ func extractStopReason(j map[string]any) string {
 	return ""
 }
 
+// extractUsage reads token counts off a stream event. Anthropic puts them in two
+// places: message_start carries them under "message.usage" (input, cache, and an
+// initial output count), while each message_delta carries a top-level "usage" with
+// the running output_tokens. We take input/cache counts as they first appear and
+// keep the largest output_tokens seen, so the final total survives even if the
+// stream is truncated after the last delta.
+func (s *SSEState) extractUsage(j map[string]any) {
+	u, ok := j["usage"].(map[string]any)
+	if !ok {
+		if m, ok := j["message"].(map[string]any); ok {
+			u, _ = m["usage"].(map[string]any)
+		}
+	}
+	if u == nil {
+		return
+	}
+	s.GotUsage = true
+	if v := toInt(u["input_tokens"]); v > 0 {
+		s.InputTokens = v
+	}
+	if v := toInt(u["cache_read_input_tokens"]); v > 0 {
+		s.CacheReadTokens = v
+	}
+	if v := toInt(u["cache_creation_input_tokens"]); v > 0 {
+		s.CacheCreateTokens = v
+	}
+	if v := toInt(u["output_tokens"]); v > s.OutputTokens {
+		s.OutputTokens = v
+	}
+}
+
+// ParseCountTokens pulls input_tokens out of a POST /v1/messages/count_tokens
+// response body, which is plain JSON like {"input_tokens": 42137} (not an SSE
+// stream). This is the number Claude Code uses to decide whether the context is
+// full enough to auto-compact, so recording it lets you check the count the relay
+// actually returned. Returns 0 if the body isn't the expected shape.
+func ParseCountTokens(body string) int {
+	var j map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(body)), &j); err != nil {
+		return 0
+	}
+	return toInt(j["input_tokens"])
+}
+
 // toInt coerces a JSON number (or numeric string) to int; 0 on failure.
 func toInt(v any) int {
 	switch n := v.(type) {
@@ -167,6 +222,29 @@ func toInt(v any) int {
 		}
 	}
 	return 0
+}
+
+// TokenSummary returns a compact, human-readable token-usage string for the log
+// line, e.g. "输入1200 输出48 缓存读3000". Only non-zero counts are shown. Empty
+// string means the stream carried no usage (no token counts to report).
+func (s *SSEState) TokenSummary() string {
+	if !s.GotUsage {
+		return ""
+	}
+	parts := make([]string, 0, 4)
+	if s.InputTokens > 0 {
+		parts = append(parts, fmt.Sprintf("输入%d", s.InputTokens))
+	}
+	if s.OutputTokens > 0 {
+		parts = append(parts, fmt.Sprintf("输出%d", s.OutputTokens))
+	}
+	if s.CacheReadTokens > 0 {
+		parts = append(parts, fmt.Sprintf("缓存读%d", s.CacheReadTokens))
+	}
+	if s.CacheCreateTokens > 0 {
+		parts = append(parts, fmt.Sprintf("缓存写%d", s.CacheCreateTokens))
+	}
+	return strings.Join(parts, " ")
 }
 
 // ToolSummary returns a compact, human-readable description of the tool calls

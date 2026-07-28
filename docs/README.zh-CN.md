@@ -91,9 +91,24 @@ $env:NODE_EXTRA_CA_CERTS = "<ca/ca-cert.pem 的路径>"
 | `http_error:<code>` | 非 2xx HTTP 状态（401/403/429/5xx 等） |
 | `client_closed_first` | 服务端还没结束，客户端先挂断 |
 | `upstream_error` | 代理无法完成上游请求 |
+| `count_tokens_ok` | `count_tokens` 正常返回（普通 JSON，非流式，不参与断流判定） |
+| `count_tokens_incomplete` | `count_tokens` 响应未拿到 `input_tokens` |
 
 `--analyze` 会把这些判定按当天日志汇总，并对 HTTP 错误响应分组，让规律一目了然——连续的 502/504 指向
 relay/网关，429 指向限流，401/403 指向鉴权。
+
+### Token 用量
+
+对于流式的 `/v1/messages` 响应，ccwatcher 直接从 SSE 线格式里读出 token 计数：`message_start`
+事件带 `input_tokens` 和缓存计数（`cache_read_input_tokens`、`cache_creation_input_tokens`），
+`message_delta` 事件带累计的 `output_tokens`。这些数值会记录在两处：
+
+- 人类可读日志行的结尾，如 `token[输入1200 输出48 缓存读3000]`；
+- JSONL 事件里 `sse.usage` 对象的 `inputTokens`、`outputTokens`、`cacheReadTokens`、
+  `cacheCreateTokens` 字段。
+
+`--analyze` 会把当天到主机的所有流的 token 汇总，单列一段展示输入、输出、缓存和总量。若某个流在首个
+usage 到达前就被截断，它不计入用量统计。
 
 ### 请求体捕获与 `MON_BODY`
 

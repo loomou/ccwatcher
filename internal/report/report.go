@@ -28,17 +28,26 @@ type logEvent struct {
 	BytesDown  int64       `json:"bytesDown"`
 	ClosedBy   string      `json:"closedBy"`
 	Error      string      `json:"error"`
-	Stalls     []any       `json:"stalls"`
-	SSE        *sseLogView `json:"sse"`
-	Err        string      `json:"err"`
-	TotalMS    float64     `json:"totalMs"`
+	Stalls      []any       `json:"stalls"`
+	SSE         *sseLogView `json:"sse"`
+	CountTokens int         `json:"countTokens"`
+	Err         string      `json:"err"`
+	TotalMS     float64     `json:"totalMs"`
 }
 
 type sseLogView struct {
-	Events     int    `json:"events"`
-	LastType   string `json:"lastType"`
-	GotStop    bool   `json:"gotStop"`
-	StopReason string `json:"stopReason"`
+	Events     int          `json:"events"`
+	LastType   string       `json:"lastType"`
+	GotStop    bool         `json:"gotStop"`
+	StopReason string       `json:"stopReason"`
+	Usage      *usageLogView `json:"usage"`
+}
+
+type usageLogView struct {
+	InputTokens       int `json:"inputTokens"`
+	OutputTokens      int `json:"outputTokens"`
+	CacheReadTokens   int `json:"cacheReadTokens"`
+	CacheCreateTokens int `json:"cacheCreateTokens"`
 }
 
 type kv struct {
@@ -133,6 +142,59 @@ func Run(logDir string, args []string) {
 	sort.Slice(vs, func(i, j int) bool { return vs[i].n > vs[j].n })
 	for _, v := range vs {
 		fmt.Printf("  %4d  %s\n", v.n, v.k)
+	}
+
+	// Token usage across the day's streams to the primary host. Only streams that
+	// carried a usage payload count toward the "with usage" tally; the rest (errors,
+	// truncated-before-first-usage) simply contribute nothing.
+	var inTok, outTok, cacheRead, cacheCreate, withUsage int
+	for _, c := range primaryCloses {
+		if c.SSE == nil || c.SSE.Usage == nil {
+			continue
+		}
+		u := c.SSE.Usage
+		if u.InputTokens == 0 && u.OutputTokens == 0 &&
+			u.CacheReadTokens == 0 && u.CacheCreateTokens == 0 {
+			continue
+		}
+		withUsage++
+		inTok += u.InputTokens
+		outTok += u.OutputTokens
+		cacheRead += u.CacheReadTokens
+		cacheCreate += u.CacheCreateTokens
+	}
+	if withUsage > 0 {
+		fmt.Printf("\n--- token usage (%d stream(s) with usage) ---\n", withUsage)
+		fmt.Printf("  input        : %d\n", inTok)
+		fmt.Printf("  output       : %d\n", outTok)
+		fmt.Printf("  cache read   : %d\n", cacheRead)
+		fmt.Printf("  cache create : %d\n", cacheCreate)
+		fmt.Printf("  total        : %d  (input+output+cache)\n", inTok+outTok+cacheRead+cacheCreate)
+	}
+
+	// count_tokens requests: what Claude Code asked the relay for when deciding
+	// whether to auto-compact. A count that looks wrong here (e.g. far below the
+	// real context size) is a lead for "compaction never fires". We list the
+	// individual counts so an off pattern stands out.
+	var ctVals []int
+	for _, c := range primaryCloses {
+		if c.CountTokens > 0 {
+			ctVals = append(ctVals, c.CountTokens)
+		}
+	}
+	if len(ctVals) > 0 {
+		sum := 0
+		mx := 0
+		for _, v := range ctVals {
+			sum += v
+			if v > mx {
+				mx = v
+			}
+		}
+		fmt.Printf("\n--- count_tokens requests (%d) ---\n", len(ctVals))
+		fmt.Printf("  max reported : %d\n", mx)
+		fmt.Printf("  avg reported : %d\n", sum/len(ctVals))
+		fmt.Printf("  (this is the context size Claude Code sees when deciding whether to auto-compact)\n")
 	}
 
 	// HTTP error status breakdown: the verdict already carries the exact code

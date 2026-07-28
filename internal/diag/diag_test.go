@@ -151,3 +151,86 @@ func TestClassify_MaxTokensIsClean(t *testing.T) {
 		t.Fatalf("expected clean_stop:max_tokens, got %q", v)
 	}
 }
+
+// Token usage is read straight off the wire: message_start carries the input and
+// cache counts (under message.usage), message_delta carries the running output
+// count (top-level usage). Both must land in the right fields.
+func TestSSE_TokenUsage(t *testing.T) {
+	s := feedChunks(
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1200,\"cache_read_input_tokens\":3000,\"cache_creation_input_tokens\":500,\"output_tokens\":1}}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":48}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.GotUsage {
+		t.Fatalf("expected GotUsage=true")
+	}
+	if s.InputTokens != 1200 {
+		t.Errorf("InputTokens = %d, want 1200", s.InputTokens)
+	}
+	if s.OutputTokens != 48 {
+		t.Errorf("OutputTokens = %d, want 48 (final delta value)", s.OutputTokens)
+	}
+	if s.CacheReadTokens != 3000 {
+		t.Errorf("CacheReadTokens = %d, want 3000", s.CacheReadTokens)
+	}
+	if s.CacheCreateTokens != 500 {
+		t.Errorf("CacheCreateTokens = %d, want 500", s.CacheCreateTokens)
+	}
+}
+
+// A stream truncated after some deltas still reports the largest output count it
+// acknowledged before the cut, not zero.
+func TestSSE_TokenUsageTruncatedKeepsMax(t *testing.T) {
+	s := feedChunks(
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":1}}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":40}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":90}}\n\n",
+	)
+	if s.OutputTokens != 90 {
+		t.Errorf("OutputTokens = %d, want 90 (max seen before truncation)", s.OutputTokens)
+	}
+}
+
+// A stream that carries no usage payload must leave GotUsage false so the log
+// omits the token fields rather than reporting spurious zeros.
+func TestSSE_NoUsage(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\n",
+	)
+	if s.GotUsage {
+		t.Fatalf("expected GotUsage=false when no usage payload appears")
+	}
+}
+
+// ParseCountTokens pulls input_tokens out of the plain JSON body of a
+// count_tokens response; a non-JSON or field-less body reads as 0 (no count).
+func TestParseCountTokens(t *testing.T) {
+	if n := ParseCountTokens(`{"input_tokens": 12345}`); n != 12345 {
+		t.Errorf("ParseCountTokens = %d, want 12345", n)
+	}
+	if n := ParseCountTokens(`{"type":"error","error":{"type":"overloaded_error"}}`); n != 0 {
+		t.Errorf("ParseCountTokens on error body = %d, want 0", n)
+	}
+	if n := ParseCountTokens(`not json`); n != 0 {
+		t.Errorf("ParseCountTokens on garbage = %d, want 0", n)
+	}
+}
+
+// The regression this feature exists to fix: a count_tokens request is a plain
+// request/response, not a stream. It must never be classified as a 断流 for
+// lacking a message_stop it was never going to send.
+func TestClassify_CountTokensNotTruncated(t *testing.T) {
+	// Clean case: upstream returned the whole body and we parsed a count.
+	c := &ConnStat{
+		IsCountTokens: true, CountTokens: 12345,
+		UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end",
+	}
+	if v := c.Classify(); v != "count_tokens_ok" {
+		t.Fatalf("expected count_tokens_ok, got %q", v)
+	}
+	// An HTTP error on the count_tokens endpoint is still a hard error.
+	c = &ConnStat{IsCountTokens: true, Status: 429, ClosedBy: "server"}
+	if v := c.Classify(); v != "http_error:429" {
+		t.Fatalf("expected http_error:429, got %q", v)
+	}
+}
