@@ -13,7 +13,7 @@ func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"MON_PORT", "MON_TARGET", "MON_TARGET_PORT", "MON_STALL_MS",
-		"MON_PROBE_MS", "MON_BODY", "MON_LOG_DIR", "ANTHROPIC_BASE_URL",
+		"MON_PROBE_MS", "MON_PROBE", "MON_BODY", "MON_LOG_DIR", "ANTHROPIC_BASE_URL",
 	} {
 		t.Setenv(k, "")
 		os.Unsetenv(k)
@@ -134,5 +134,43 @@ func TestLoad_NoTargetErrors(t *testing.T) {
 	clearEnv(t)
 	if _, _, err := Load(Flags{}); err == nil {
 		t.Error("Load with no target should error")
+	}
+}
+
+func TestLoad_ProbeDefaultsOff(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("MON_TARGET", "relay.example.com")
+	cfg, _, err := Load(Flags{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Probe {
+		t.Error("Probe = true, want false (probe must default off)")
+	}
+}
+
+func TestLoad_ProbeEnvEnables(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("MON_TARGET", "relay.example.com")
+	t.Setenv("MON_PROBE", "true")
+	cfg, _, err := Load(Flags{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Probe {
+		t.Error("Probe = false, want true (MON_PROBE=true must enable)")
+	}
+}
+
+func TestLoad_ProbeFlagBeatsEnv(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("MON_TARGET", "relay.example.com")
+	t.Setenv("MON_PROBE", "true")
+	cfg, _, err := Load(Flags{Probe: "false"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Probe {
+		t.Error("Probe = true, want false (--probe=false flag must win over env)")
 	}
 }

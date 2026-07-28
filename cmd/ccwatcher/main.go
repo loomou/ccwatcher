@@ -78,6 +78,10 @@ func main() {
 			analyze = true
 		case a == "--no-claude":
 			runClaude = false
+		case a == "--probe":
+			fl.Probe = "true"
+		case strings.HasPrefix(a, "--probe="):
+			fl.Probe = strings.TrimPrefix(a, "--probe=")
 		default:
 			// Try "--flag=value" then "--flag value" for every known string flag.
 			matched := false
@@ -166,7 +170,10 @@ func main() {
 	logx.Say("logging to %s", logPath)
 
 	stopProbe := make(chan struct{})
-	go p.ProbeLoop(stopProbe)
+	if cfg.Probe {
+		go p.ProbeLoop(stopProbe)
+		logx.Say("reachability probe: on (every %dms)", cfg.ProbeMS)
+	}
 
 	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
 	var claudeCmd *exec.Cmd

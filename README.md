@@ -56,7 +56,8 @@ Every tunable can be set three ways. Precedence, highest first:
 | `--target-port` | `MON_TARGET_PORT` | `443` | relay port (overrides a port from `--target`) |
 | `--port` | `MON_PORT` | `8888` | local proxy listen port |
 | `--stall-ms` | `MON_STALL_MS` | `15000` | idle gap that counts as a stall |
-| `--probe-ms` | `MON_PROBE_MS` | `5000` | health-probe interval |
+| `--probe` | `MON_PROBE` | `false` | enable the periodic reachability probe |
+| `--probe-ms` | `MON_PROBE_MS` | `5000` | probe interval (only when `--probe` is on) |
 | `--body` | `MON_BODY` | `full` | body capture: `full` or `meta` |
 | `--log-dir` | `MON_LOG_DIR` | `./logs` | where logs are written |
 | `--env-file` | — | `.env` | dotenv file to load at startup |

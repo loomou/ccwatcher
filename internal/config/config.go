@@ -23,6 +23,7 @@ type Config struct {
 	TargetPrt int
 	StallMS   int
 	ProbeMS   int
+	Probe     bool // run the periodic reachability probe (default off)
 	BodyMode  string // "full" | "meta"
 	LogDir    string
 }
@@ -35,6 +36,7 @@ type Flags struct {
 	Port      string
 	StallMS   string
 	ProbeMS   string
+	Probe     string
 	BodyMode  string
 	LogDir    string
 	TargetPrt string
@@ -113,6 +115,28 @@ func pickInt(flagVal, envKey string, def int) int {
 		}
 	}
 	return def
+}
+
+// pickBool resolves a boolean tunable with the same flag > env > default precedence
+// as pick/pickInt. Accepted true values are "1", "true", "yes", "on" (case-insensitive);
+// anything else that is non-empty counts as false. An empty flag/env falls through.
+func pickBool(flagVal, envKey string, def bool) bool {
+	if flagVal != "" {
+		return parseBool(flagVal)
+	}
+	if v := os.Getenv(envKey); v != "" {
+		return parseBool(v)
+	}
+	return def
+}
+
+func parseBool(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // ResolveTarget picks the relay host/port with this precedence:
@@ -199,6 +223,7 @@ func Load(f Flags) (Config, string, error) {
 		TargetPrt: port,
 		StallMS:   pickInt(f.StallMS, "MON_STALL_MS", 15000),
 		ProbeMS:   pickInt(f.ProbeMS, "MON_PROBE_MS", 5000),
+		Probe:     pickBool(f.Probe, "MON_PROBE", false),
 		BodyMode:  pick(f.BodyMode, "MON_BODY", "full"),
 		LogDir:    pick(f.LogDir, "MON_LOG_DIR", filepath.Join(dir, "logs")),
 	}, src, nil
