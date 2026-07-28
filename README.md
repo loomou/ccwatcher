@@ -42,7 +42,30 @@ ccwatcher --no-claude                # proxy only (set the two env vars yourself
 ccwatcher --analyze                  # print a report from today's log and exit
 ```
 
+### Configuration
+
+Every tunable can be set three ways. Precedence, highest first:
+
+1. a command-line flag,
+2. an environment variable,
+3. a value in a `.env` file (real environment variables win over the file).
+
+| flag | env var | default | meaning |
+| --- | --- | --- | --- |
+| `--target` | `MON_TARGET` / `ANTHROPIC_BASE_URL` | — | relay host (`host`, `host:port`, or a URL) |
+| `--target-port` | `MON_TARGET_PORT` | `443` | relay port (overrides a port from `--target`) |
+| `--port` | `MON_PORT` | `8888` | local proxy listen port |
+| `--stall-ms` | `MON_STALL_MS` | `15000` | idle gap that counts as a stall |
+| `--probe-ms` | `MON_PROBE_MS` | `5000` | health-probe interval |
+| `--body` | `MON_BODY` | `full` | body capture: `full` or `meta` |
+| `--log-dir` | `MON_LOG_DIR` | `./logs` | where logs are written |
+| `--env-file` | — | `.env` | dotenv file to load at startup |
+
 Target precedence: `--target` flag > `MON_TARGET` env > `ANTHROPIC_BASE_URL`.
+
+Copy `.env.example` to `.env` and fill in what you need — a `.env` in the working
+directory is loaded automatically. Because it typically holds the relay host and
+other local settings, `.env` is gitignored; commit `.env.example` instead.
 
 With `--no-claude`, point your own shell at the proxy:
 

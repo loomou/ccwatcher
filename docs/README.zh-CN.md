@@ -36,7 +36,29 @@ ccwatcher --no-claude                # 仅代理（两个环境变量自己设�
 ccwatcher --analyze                  # 从当天日志打印报告后退出
 ```
 
+### 配置
+
+每个可调项都有三种设置方式，优先级从高到低：
+
+1. 命令行参数，
+2. 环境变量，
+3. `.env` 文件中的值（真实环境变量优先于文件）。
+
+| 参数 | 环境变量 | 默认值 | 含义 |
+| --- | --- | --- | --- |
+| `--target` | `MON_TARGET` / `ANTHROPIC_BASE_URL` | — | relay 主机（`host`、`host:port` 或 URL） |
+| `--target-port` | `MON_TARGET_PORT` | `443` | relay 端口（覆盖 `--target` 里带的端口） |
+| `--port` | `MON_PORT` | `8888` | 本地代理监听端口 |
+| `--stall-ms` | `MON_STALL_MS` | `15000` | 判定为卡顿的空闲间隔（毫秒） |
+| `--probe-ms` | `MON_PROBE_MS` | `5000` | 健康探测间隔（毫秒） |
+| `--body` | `MON_BODY` | `full` | 请求/响应体记录量：`full` 或 `meta` |
+| `--log-dir` | `MON_LOG_DIR` | `./logs` | 日志写入目录 |
+| `--env-file` | — | `.env` | 启动时加载的 dotenv 文件 |
+
 目标优先级：`--target` 参数 > `MON_TARGET` 环境变量 > `ANTHROPIC_BASE_URL`。
+
+把 `.env.example` 复制为 `.env` 并按需填写——工作目录下的 `.env` 会被自动加载。由于它通常存放
+relay 主机等本地设置，`.env` 已被 gitignore；提交 `.env.example` 即可。
 
 使用 `--no-claude` 时，在自己的终端里指向代理：
 
