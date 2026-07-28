@@ -1,0 +1,93 @@
+name: CI
+
+# Build, vet, and test on every platform we expect ccwatcher to run on. The
+# project is standard-library-only, so there is nothing to install beyond Go
+# itself and no third-party actions are needed past the official checkout/setup
+# pair.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Cancel superseded runs on the same ref so a quick follow-up push does not
+# queue behind the run it replaces.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # Report every platform's result: one failing OS should not hide the
+      # others, which is the whole point of testing three of them.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # Track the version in go.mod so CI and local builds cannot drift.
+          go-version-file: go.mod
+          # No dependencies means no go.sum to key a cache on, and nothing worth
+          # caching; leaving it on only produces a "no file matched" warning.
+          cache: false
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # -race covers the mutex-guarded logger, the concurrent connection
+      # handling, and the background probe goroutine. -count=1 disables the test
+      # cache so every run actually executes.
+      - name: Test
+        run: go test -race -count=1 ./...
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # gofmt -l prints files that need formatting and exits 0 either way, so
+      # turn any output into a failure and show what needs fixing.
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-clean:"
+            echo "$unformatted"
+            echo
+            gofmt -d .
+            exit 1
+          fi
+
+      # go mod tidy must be a no-op. This is what keeps the zero-dependency
+      # promise honest: an accidental third-party import shows up here as a
+      # go.mod diff (and a go.sum that tidy would have to create).
+      - name: Tidy check
+        run: |
+          go mod tidy
+          if ! git diff --exit-code -- go.mod go.sum; then
+            echo "go mod tidy changed go.mod/go.sum; run it locally and commit the result."
+            exit 1
+          fi
+          if [ -f go.sum ] && ! git ls-files --error-unmatch go.sum >/dev/null 2>&1; then
+            echo "go mod tidy created an untracked go.sum, so a dependency was added:"
+            cat go.sum
+            exit 1
+          fi
