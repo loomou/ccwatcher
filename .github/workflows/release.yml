@@ -1,0 +1,93 @@
+name: Release
+
+# Build cross-platform binaries and publish them on a GitHub Release whenever a
+# version tag is pushed. The project is standard-library-only, so cross-compiling
+# is just a matter of setting GOOS/GOARCH — no CGO, no C toolchain, no per-target
+# runner. That is why one Linux job can produce every artifact.
+on:
+  push:
+    tags: ["v*"]
+  # Allow a dry run from the Actions tab: it builds and uploads workflow
+  # artifacts but does not create a Release (that needs a tag).
+  workflow_dispatch:
+
+# The release step needs write access to create the Release and upload assets.
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # Guard the release on the same gates CI enforces, so a tag can never ship
+      # a binary that would have failed the normal pipeline.
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Build binaries
+        run: |
+          set -euo pipefail
+          # Derive the version from the tag (refs/tags/v1.2.3 -> v1.2.3); a manual
+          # dispatch has no tag, so fall back to the short commit SHA.
+          version="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            version="$(git rev-parse --short HEAD)"
+          fi
+          echo "Building version $version"
+
+          mkdir -p dist
+          # linux/darwin/windows on amd64 + arm64. These are the platforms the
+          # standard-library binary runs on unmodified.
+          targets="linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64"
+          for t in $targets; do
+            goos="${t%/*}"
+            goarch="${t#*/}"
+            out="ccwatcher-${version}-${goos}-${goarch}"
+            bin="${out}"
+            if [ "$goos" = "windows" ]; then
+              bin="${out}.exe"
+            fi
+            echo "-> $bin"
+            # -s -w strips the symbol table and DWARF to shrink the binary; the
+            # version is stamped into main.version. CGO stays off so the build is
+            # fully static and portable.
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "-s -w -X main.version=${version}" \
+              -o "dist/${bin}" ./cmd/ccwatcher
+          done
+
+          # A checksums file so downloaders can verify what they fetched.
+          (cd dist && sha256sum * > checksums.txt)
+          ls -l dist
+
+      # On a tag push: publish a Release with all artifacts attached. gh reads
+      # GITHUB_TOKEN from the environment; the release notes are auto-generated
+      # from the commits since the previous tag.
+      - name: Create release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            dist/*
+
+      # On a manual dispatch (no tag): keep the binaries as workflow artifacts so
+      # the build can be exercised without cutting a release.
+      - name: Upload artifacts (dry run)
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ccwatcher-binaries
+          path: dist/*

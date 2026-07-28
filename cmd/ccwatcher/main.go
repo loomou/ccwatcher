@@ -47,8 +47,22 @@ import (
 	"ccwatcher/internal/report"
 )
 
+// version is stamped at build time via -ldflags "-X main.version=<tag>". It
+// stays "dev" for a plain `go build`, so a binary always reports where it came
+// from — a released artifact prints its tag, a local build prints "dev".
+var version = "dev"
+
 func main() {
 	rawArgs := os.Args[1:]
+
+	// --version prints the build version and exits, before any other work.
+	// Only the long form is claimed: -v is left for pass-through to claude.
+	for _, a := range rawArgs {
+		if a == "--version" {
+			fmt.Printf("ccwatcher %s\n", version)
+			return
+		}
+	}
 
 	// Parse our own flags and strip them out; whatever remains is passed through
 	// to claude. Each tunable has both a "--flag value" and a "--flag=value" form.
