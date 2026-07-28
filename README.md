@@ -60,6 +60,8 @@ Every tunable can be set three ways. Precedence, highest first:
 | `--probe-ms` | `MON_PROBE_MS` | `5000` | probe interval (only when `--probe` is on) |
 | `--body` | `MON_BODY` | `full` | body capture: `full` or `meta` |
 | `--log-dir` | `MON_LOG_DIR` | `./logs` | where logs are written |
+| `--log-max-mb` | `MON_LOG_MAX_MB` | `32` | rotate the active log once it passes this size (`0` = never) |
+| `--log-keep-days` | `MON_LOG_KEEP_DAYS` | `7` | delete logs older than this at startup (`0` = keep all) |
 | `--env-file` | — | `.env` | dotenv file to load at startup |
 
 Target precedence: `--target` flag > `MON_TARGET` env > `ANTHROPIC_BASE_URL`.
@@ -85,6 +87,16 @@ Every request is logged twice, under `logs/`:
 
 - `ccwatcher-<date>.jsonl` — one structured event per connection close, for tooling.
 - `ccwatcher-<date>.log` — a human-readable line per connection.
+
+Both files roll over on their own so a long watch never grows one file without bound. The logger moves to a new date's files when the UTC day changes, and when the active file passes `--log-max-mb` it is renamed to the next free archive slot and a fresh file is started:
+
+```
+ccwatcher-2026-07-28.jsonl      <- active, being written
+ccwatcher-2026-07-28.1.jsonl    <- filled, archived
+ccwatcher-2026-07-28.2.jsonl
+```
+
+`--analyze` reads a day's whole series (archives in write order, then the active file), so rotation never hides part of a run. Logs older than `--log-keep-days` are deleted at startup; only `ccwatcher-*` files are ever removed, so anything else in the directory is left alone.
 
 Each connection gets a **verdict** describing how the stream ended:
 

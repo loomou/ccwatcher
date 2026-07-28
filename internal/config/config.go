@@ -23,9 +23,15 @@ type Config struct {
 	TargetPrt int
 	StallMS   int
 	ProbeMS   int
-	Probe     bool // run the periodic reachability probe (default off)
+	Probe     bool   // run the periodic reachability probe (default off)
 	BodyMode  string // "full" | "meta"
 	LogDir    string
+
+	// Log rotation and retention, so a long watch cannot grow one file without
+	// bound. LogMaxMB rotates the active file once it passes that size (0 = never);
+	// LogKeepDays deletes logs older than that at startup (0 = keep everything).
+	LogMaxMB    int
+	LogKeepDays int
 }
 
 // Flags carries the command-line overrides for each tunable. Every field is a
@@ -40,6 +46,9 @@ type Flags struct {
 	BodyMode  string
 	LogDir    string
 	TargetPrt string
+
+	LogMaxMB    string
+	LogKeepDays string
 }
 
 // LoadDotEnv reads a KEY=VALUE file and sets any variable not already present in
@@ -140,9 +149,10 @@ func parseBool(s string) bool {
 }
 
 // ResolveTarget picks the relay host/port with this precedence:
-//   1. the --target CLI flag (explicit, highest priority)
-//   2. MON_TARGET / MON_TARGET_PORT env vars (which may come from a .env file)
-//   3. ANTHROPIC_BASE_URL (what Claude Code uses)
+//  1. the --target CLI flag (explicit, highest priority)
+//  2. MON_TARGET / MON_TARGET_PORT env vars (which may come from a .env file)
+//  3. ANTHROPIC_BASE_URL (what Claude Code uses)
+//
 // No hardcoded relay default: fail loudly rather than monitor a stale domain.
 // flagTarget may be "host" or "host:port" (or a full URL); empty means unset.
 // flagPort, when non-empty, overrides the port from any source above.
@@ -226,5 +236,8 @@ func Load(f Flags) (Config, string, error) {
 		Probe:     pickBool(f.Probe, "MON_PROBE", false),
 		BodyMode:  pick(f.BodyMode, "MON_BODY", "full"),
 		LogDir:    pick(f.LogDir, "MON_LOG_DIR", filepath.Join(dir, "logs")),
+
+		LogMaxMB:    pickInt(f.LogMaxMB, "MON_LOG_MAX_MB", 32),
+		LogKeepDays: pickInt(f.LogKeepDays, "MON_LOG_KEEP_DAYS", 7),
 	}, src, nil
 }

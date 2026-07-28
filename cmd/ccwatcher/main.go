@@ -61,14 +61,16 @@ func main() {
 	var fl config.Flags
 	// strFlags maps each value-taking flag name to where its value lands.
 	strFlags := map[string]*string{
-		"--target":      &fl.Target,
-		"--port":        &fl.Port,
-		"--target-port": &fl.TargetPrt,
-		"--stall-ms":    &fl.StallMS,
-		"--probe-ms":    &fl.ProbeMS,
-		"--body":        &fl.BodyMode,
-		"--log-dir":     &fl.LogDir,
-		"--env-file":    &envFile,
+		"--target":        &fl.Target,
+		"--port":          &fl.Port,
+		"--target-port":   &fl.TargetPrt,
+		"--stall-ms":      &fl.StallMS,
+		"--probe-ms":      &fl.ProbeMS,
+		"--body":          &fl.BodyMode,
+		"--log-dir":       &fl.LogDir,
+		"--log-max-mb":    &fl.LogMaxMB,
+		"--log-keep-days": &fl.LogKeepDays,
+		"--env-file":      &envFile,
 	}
 	var passArgs []string
 	for i := 0; i < len(rawArgs); i++ {
@@ -144,7 +146,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	lg, logPath, err := logx.New(cfg.LogDir)
+	lg, logPath, err := logx.NewWithOptions(cfg.LogDir, logx.Options{
+		MaxBytes: int64(cfg.LogMaxMB) * 1024 * 1024,
+		KeepDays: cfg.LogKeepDays,
+	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[ccwatcher] log: %v\n", err)
 		os.Exit(1)

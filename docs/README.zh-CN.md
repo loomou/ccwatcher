@@ -54,6 +54,8 @@ ccwatcher --analyze                  # 从当天日志打印报告后退出
 | `--probe-ms` | `MON_PROBE_MS` | `5000` | 健康探测间隔（毫秒，仅在 `--probe` 开启时生效） |
 | `--body` | `MON_BODY` | `full` | 请求/响应体记录量：`full` 或 `meta` |
 | `--log-dir` | `MON_LOG_DIR` | `./logs` | 日志写入目录 |
+| `--log-max-mb` | `MON_LOG_MAX_MB` | `32` | 单个日志文件超过该体积就轮转归档（`0` = 不轮转） |
+| `--log-keep-days` | `MON_LOG_KEEP_DAYS` | `7` | 启动时清理超过该天数的日志（`0` = 全部保留） |
 | `--env-file` | — | `.env` | 启动时加载的 dotenv 文件 |
 
 目标优先级：`--target` 参数 > `MON_TARGET` 环境变量 > `ANTHROPIC_BASE_URL`。
@@ -77,6 +79,16 @@ $env:NODE_EXTRA_CA_CERTS = "<ca/ca-cert.pem 的路径>"
 
 - `ccwatcher-<日期>.jsonl` —— 每次连接关闭一条结构化事件，供工具消费。
 - `ccwatcher-<日期>.log` —— 每次连接一行人类可读记录。
+
+两个文件都会自动轮转，长时间运行不会让单个文件无上限膨胀。UTC 日期变化时会自动切换到新一天的文件；活动文件体积超过 `--log-max-mb` 时会被改名归档到下一个空闲序号，然后开一个新文件继续写：
+
+```
+ccwatcher-2026-07-28.jsonl      <- 当前正在写入
+ccwatcher-2026-07-28.1.jsonl    <- 已写满，归档
+ccwatcher-2026-07-28.2.jsonl
+```
+
+`--analyze` 会按写入顺序读取当天的整个文件序列（先归档、后活动文件），所以轮转不会让分析漏掉数据。超过 `--log-keep-days` 的日志会在启动时清理，且只删除 `ccwatcher-*` 文件，目录里其他文件不受影响。
 
 每个连接都会得到一个描述流结束方式的**判定（verdict）**：
 

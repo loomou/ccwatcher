@@ -13,7 +13,8 @@ func clearEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"MON_PORT", "MON_TARGET", "MON_TARGET_PORT", "MON_STALL_MS",
-		"MON_PROBE_MS", "MON_PROBE", "MON_BODY", "MON_LOG_DIR", "ANTHROPIC_BASE_URL",
+		"MON_PROBE_MS", "MON_PROBE", "MON_BODY", "MON_LOG_DIR",
+		"MON_LOG_MAX_MB", "MON_LOG_KEEP_DAYS", "ANTHROPIC_BASE_URL",
 	} {
 		t.Setenv(k, "")
 		os.Unsetenv(k)
@@ -172,5 +173,53 @@ func TestLoad_ProbeFlagBeatsEnv(t *testing.T) {
 	}
 	if cfg.Probe {
 		t.Error("Probe = true, want false (--probe=false flag must win over env)")
+	}
+}
+
+func TestLoad_LogRotationDefaults(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("MON_TARGET", "relay.example.com")
+	cfg, _, err := Load(Flags{})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LogMaxMB != 32 {
+		t.Errorf("LogMaxMB = %d, want 32 (default)", cfg.LogMaxMB)
+	}
+	if cfg.LogKeepDays != 7 {
+		t.Errorf("LogKeepDays = %d, want 7 (default)", cfg.LogKeepDays)
+	}
+}
+
+func TestLoad_LogRotationFlagBeatsEnv(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("MON_TARGET", "relay.example.com")
+	t.Setenv("MON_LOG_MAX_MB", "10")
+	t.Setenv("MON_LOG_KEEP_DAYS", "3")
+	cfg, _, err := Load(Flags{LogMaxMB: "64", LogKeepDays: "14"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LogMaxMB != 64 {
+		t.Errorf("LogMaxMB = %d, want 64 (flag must win)", cfg.LogMaxMB)
+	}
+	if cfg.LogKeepDays != 14 {
+		t.Errorf("LogKeepDays = %d, want 14 (flag must win)", cfg.LogKeepDays)
+	}
+}
+
+// 0 must survive as 0 (meaning "disabled"), not fall back to the default.
+func TestLoad_LogRotationZeroDisables(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("MON_TARGET", "relay.example.com")
+	cfg, _, err := Load(Flags{LogMaxMB: "0", LogKeepDays: "0"})
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LogMaxMB != 0 {
+		t.Errorf("LogMaxMB = %d, want 0 (explicit 0 disables rotation)", cfg.LogMaxMB)
+	}
+	if cfg.LogKeepDays != 0 {
+		t.Errorf("LogKeepDays = %d, want 0 (explicit 0 disables cleanup)", cfg.LogKeepDays)
 	}
 }
