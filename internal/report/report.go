@@ -10,24 +10,24 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"ccwatcher/internal/diag"
+	"ccwatcher/internal/logx"
 )
 
 type logEvent struct {
-	Event      string      `json:"event"`
-	TS         string      `json:"ts"`
-	ID         int         `json:"id"`
-	Host       string      `json:"host"`
-	Verdict    string      `json:"verdict"`
-	DurationMS int64       `json:"durationMs"`
-	BytesDown  int64       `json:"bytesDown"`
-	ClosedBy   string      `json:"closedBy"`
-	Error      string      `json:"error"`
+	Event       string      `json:"event"`
+	TS          string      `json:"ts"`
+	ID          int         `json:"id"`
+	Host        string      `json:"host"`
+	Verdict     string      `json:"verdict"`
+	DurationMS  int64       `json:"durationMs"`
+	BytesDown   int64       `json:"bytesDown"`
+	ClosedBy    string      `json:"closedBy"`
+	Error       string      `json:"error"`
 	Stalls      []any       `json:"stalls"`
 	SSE         *sseLogView `json:"sse"`
 	CountTokens int         `json:"countTokens"`
@@ -62,47 +62,66 @@ type kv struct {
 // prints the report. args is the raw CLI tail so an explicit path after
 // --analyze can be honored.
 func Run(logDir string, args []string) {
-	file := ""
+	explicit := ""
 	for i, a := range args {
 		if a == "--analyze" && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-			file = args[i+1]
+			explicit = args[i+1]
 		}
 	}
-	if file == "" {
-		day := time.Now().UTC().Format("2006-01-02")
-		file = filepath.Join(logDir, fmt.Sprintf("ccwatcher-%s.jsonl", day))
-	}
 
-	f, err := os.Open(file)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "no log file: %s\n", file)
-		os.Exit(1)
+	// An explicit path is read on its own. Otherwise read today's whole rotated
+	// series (archives in write order, then the active file) so a day split across
+	// several files still reports as one run.
+	var files []string
+	label := ""
+	if explicit != "" {
+		files = []string{explicit}
+		label = explicit
+	} else {
+		day := time.Now().UTC().Format("2006-01-02")
+		files = logx.SeriesFor(logDir, day)
+		switch len(files) {
+		case 0:
+			fmt.Fprintf(os.Stderr, "no log file for %s in %s\n", day, logDir)
+			os.Exit(1)
+		case 1:
+			label = files[0]
+		default:
+			label = fmt.Sprintf("%s (+%d rotated archive(s))", files[len(files)-1], len(files)-1)
+		}
 	}
-	defer f.Close()
 
 	var closes, stalls, probes, probeFails []logEvent
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1024*1024), 8*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	for _, file := range files {
+		f, err := os.Open(file)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "no log file: %s\n", file)
+			os.Exit(1)
 		}
-		var e logEvent
-		if err := json.Unmarshal([]byte(line), &e); err != nil {
-			continue
-		}
-		switch e.Event {
-		case "conn_close":
-			closes = append(closes, e)
-		case "stall":
-			stalls = append(stalls, e)
-		case "probe":
-			probes = append(probes, e)
-			if e.Err != "" {
-				probeFails = append(probeFails, e)
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 1024*1024), 8*1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var e logEvent
+			if err := json.Unmarshal([]byte(line), &e); err != nil {
+				continue
+			}
+			switch e.Event {
+			case "conn_close":
+				closes = append(closes, e)
+			case "stall":
+				stalls = append(stalls, e)
+			case "probe":
+				probes = append(probes, e)
+				if e.Err != "" {
+					probeFails = append(probeFails, e)
+				}
 			}
 		}
+		f.Close()
 	}
 
 	// Determine the dominant host among closed connections (no hardcoded domain).
@@ -126,7 +145,7 @@ func Run(logDir string, args []string) {
 	}
 
 	fmt.Printf("\n=== ccwatcher report ===\n")
-	fmt.Printf("log: %s\n", file)
+	fmt.Printf("log: %s\n", label)
 	fmt.Printf("primary host: %s\n", primary)
 	fmt.Printf("connections closed: %d (to primary host: %d)\n", len(closes), len(primaryCloses))
 	fmt.Printf("live stalls observed: %d\n", len(stalls))
