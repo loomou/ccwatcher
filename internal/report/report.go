@@ -36,14 +36,24 @@ type logEvent struct {
 }
 
 type sseLogView struct {
-	Events      int           `json:"events"`
-	LastType    string        `json:"lastType"`
-	GotStop     bool          `json:"gotStop"`
-	StopReason  string        `json:"stopReason"`
-	GotText     bool          `json:"gotText"`
-	GotThinking bool          `json:"gotThinking"`
-	HasAnswer   bool          `json:"hasAnswer"`
-	Usage       *usageLogView `json:"usage"`
+	Events      int    `json:"events"`
+	LastType    string `json:"lastType"`
+	GotStop     bool   `json:"gotStop"`
+	StopReason  string `json:"stopReason"`
+	GotText     bool   `json:"gotText"`
+	GotThinking bool   `json:"gotThinking"`
+	HasAnswer   bool   `json:"hasAnswer"`
+	TextChars   int    `json:"textChars"`
+	TextDeltas  int    `json:"textDeltas"`
+	ThinkChars  int    `json:"thinkChars"`
+	TextTail    string `json:"textTail"`
+	// UsageSource names the event the prompt-side counts came from
+	// ("message_start" or "message_delta"), so a reader never compares numbers
+	// that came from different events. UsageStart and UsageFinal hold each source
+	// separately; either may be nil when that event carried no usage.
+	UsageSource string        `json:"usageSource"`
+	UsageStart  *usageLogView `json:"usageStart"`
+	UsageFinal  *usageLogView `json:"usageFinal"`
 }
 
 type usageLogView struct {
@@ -51,6 +61,32 @@ type usageLogView struct {
 	OutputTokens      int `json:"outputTokens"`
 	CacheReadTokens   int `json:"cacheReadTokens"`
 	CacheCreateTokens int `json:"cacheCreateTokens"`
+}
+
+// prompt returns the prompt-side counts from whichever source UsageSource names,
+// so the aggregation never mixes message_start and message_delta figures. Returns
+// zeros when neither source is present.
+func (v *sseLogView) prompt() (in, cacheRead, cacheCreate int) {
+	u := v.UsageStart
+	if v.UsageSource == "message_delta" {
+		u = v.UsageFinal
+	}
+	if u == nil {
+		return 0, 0, 0
+	}
+	return u.InputTokens, u.CacheReadTokens, u.CacheCreateTokens
+}
+
+// output returns the highest output count either source acknowledged.
+func (v *sseLogView) output() int {
+	out := 0
+	if v.UsageStart != nil {
+		out = v.UsageStart.OutputTokens
+	}
+	if v.UsageFinal != nil && v.UsageFinal.OutputTokens > out {
+		out = v.UsageFinal.OutputTokens
+	}
+	return out
 }
 
 type kv struct {
@@ -168,22 +204,33 @@ func Run(logDir string, args []string) {
 
 	// Token usage across the day's streams to the primary host. Only streams that
 	// carried a usage payload count toward the "with usage" tally; the rest (errors,
-	// truncated-before-first-usage) simply contribute nothing.
-	var inTok, outTok, cacheRead, cacheCreate, withUsage int
+	// truncated-before-first-usage) simply contribute nothing. Prompt-side counts
+	// are read through prompt(), which always uses a single source (usageSource) so
+	// the sum never mixes message_start and message_delta figures — the mismatch
+	// that produced the bogus "context over 100k always fails" correlation.
+	var inTok, outTok, cacheRead, cacheCreate, withUsage, mismatched int
 	for _, c := range primaryCloses {
-		if c.SSE == nil || c.SSE.Usage == nil {
+		if c.SSE == nil {
 			continue
 		}
-		u := c.SSE.Usage
-		if u.InputTokens == 0 && u.OutputTokens == 0 &&
-			u.CacheReadTokens == 0 && u.CacheCreateTokens == 0 {
+		in, cr, cc := c.SSE.prompt()
+		out := c.SSE.output()
+		if in == 0 && out == 0 && cr == 0 && cc == 0 {
 			continue
 		}
 		withUsage++
-		inTok += u.InputTokens
-		outTok += u.OutputTokens
-		cacheRead += u.CacheReadTokens
-		cacheCreate += u.CacheCreateTokens
+		inTok += in
+		outTok += out
+		cacheRead += cr
+		cacheCreate += cc
+		// Both sources present and disagreeing means the relay is rewriting usage,
+		// so its numbers (and stop_reason) are assertions, not observations.
+		if c.SSE.UsageStart != nil && c.SSE.UsageFinal != nil &&
+			(c.SSE.UsageStart.InputTokens != c.SSE.UsageFinal.InputTokens ||
+				c.SSE.UsageStart.CacheReadTokens != c.SSE.UsageFinal.CacheReadTokens ||
+				c.SSE.UsageStart.CacheCreateTokens != c.SSE.UsageFinal.CacheCreateTokens) {
+			mismatched++
+		}
 	}
 	if withUsage > 0 {
 		fmt.Printf("\n--- token usage (%d stream(s) with usage) ---\n", withUsage)
@@ -191,7 +238,11 @@ func Run(logDir string, args []string) {
 		fmt.Printf("  output       : %d\n", outTok)
 		fmt.Printf("  cache read   : %d\n", cacheRead)
 		fmt.Printf("  cache create : %d\n", cacheCreate)
-		fmt.Printf("  total        : %d  (input+output+cache)\n", inTok+outTok+cacheRead+cacheCreate)
+		fmt.Printf("  total        : %d  (input+output+cache, prompt side from usageSource)\n", inTok+outTok+cacheRead+cacheCreate)
+		if mismatched > 0 {
+			fmt.Printf("  ⚠ %d/%d stream(s) reported different usage in message_start vs message_delta\n", mismatched, withUsage)
+			fmt.Printf("    → the relay is rewriting usage; treat its token counts and stop_reason as assertions, not upstream signals\n")
+		}
 	}
 
 	// count_tokens requests: what Claude Code asked the relay for when deciding
@@ -263,6 +314,7 @@ func Run(logDir string, args []string) {
 			strings.Contains(c.Verdict, "truncated") ||
 			strings.Contains(c.Verdict, "stalled") ||
 			strings.Contains(c.Verdict, "incomplete") ||
+			strings.HasPrefix(c.Verdict, "forged_stop:") ||
 			c.Verdict == "stop_no_answer" ||
 			c.Verdict == "tool_use_no_tool" ||
 			c.Verdict == "tool_args_empty" ||
@@ -344,6 +396,7 @@ func Run(logDir string, args []string) {
 	fmt.Printf("\n--- reading the verdicts ---\n")
 	fmt.Println("  truncated_no_stop                 : relay ENDED the SSE stream with no message_stop — silent 断流, the relay's fault.")
 	fmt.Println("  stop_no_answer                    : relay sent a clean end_turn but delivered only thinking, no answer text or tool call — a likely FORGED completion. Suspect 断流 disguised as success.")
+	fmt.Println("  forged_stop:dangling_text         : end_turn, but the answer text stops on a dangling marker (a colon, a comma) with no tool call — a sentence cut mid-thought that end_turn declared complete. Likely an upstream truncation the relay reforged into a clean stop.")
 	fmt.Println("  tool_args_incomplete              : a tool call's non-empty arguments failed to parse as JSON — relay split/truncated the tool stream.")
 	fmt.Println("  tool_use_no_tool                  : stop_reason=tool_use but the stream carried no tool block at all — self-contradictory, so the completion was very likely forged.")
 	fmt.Println("  tool_args_empty                   : a named tool arrived with empty arguments — its argument stream was probably dropped (a few no-arg tools legitimately take {}).")
