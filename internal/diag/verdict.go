@@ -39,6 +39,12 @@ type ConnStat struct {
 	// auto-compact, so we record it separately from streaming usage.
 	IsCountTokens bool
 	CountTokens   int
+
+	// IsNonStream marks a /v1/messages call that came back as one plain JSON
+	// message ("stream":false) rather than an SSE stream. Such a response is
+	// complete without ever sending message_stop, so it must not be judged by
+	// stream shape — that would report every successful call as a 断流.
+	IsNonStream bool
 }
 
 // Classify turns the observed facts of one connection into a verdict code.
@@ -69,6 +75,15 @@ func (c *ConnStat) Classify() string {
 	if c.ClosedBy == "client" && !c.UpstrEnded {
 		return "client_closed_first"
 	}
+	// A non-streaming /v1/messages call ("stream":false) returns one plain JSON
+	// message and never sends message_stop, so it must not be judged by stream
+	// shape. Reaching upstream EOF with a 2xx means the whole body arrived.
+	if c.IsNonStream {
+		if c.UpstrEnded {
+			return "non_stream_ok"
+		}
+		return "non_stream_incomplete"
+	}
 	hadStall := len(c.Stalls) > 0
 	if strings.Contains(c.ErrStr, "reset") || strings.Contains(c.ErrStr, "ECONNRESET") {
 		if hadStall {
@@ -83,26 +98,41 @@ func (c *ConnStat) Classify() string {
 		// A stream that stalled then recovered and finished cleanly still counts
 		// as clean, so check for a proper stop first.
 		if c.SSE.GotStop && c.SSE.StopReason != "" {
-			// A relay that mis-reads the upstream stream (Kiro-Go #145/#146) can
-			// forge a clean message_stop+end_turn after delivering no real answer,
-			// or after splitting a tool call so its arguments don't parse. These
-			// look "clean" by stop_reason alone, so inspect the payload: a normal
-			// end_turn that carried neither answer text nor a tool call — only
-			// thinking, or nothing — is the fingerprint of a forged completion.
+			// A relay that mis-reads the upstream stream can forge a clean
+			// message_stop after delivering no real answer, or after mangling a tool
+			// call. Such a stream looks clean by stop_reason alone, so inspect the
+			// payload before trusting it. Ordered most-certain first.
 			if c.SSE.AnyToolArgsInvalid() {
 				return "tool_args_incomplete"
+			}
+			// stop_reason=tool_use with no tool_use block at all is self-contradictory:
+			// the stream claims it stopped to call a tool but never named one.
+			if c.SSE.StopReason == "tool_use" && len(c.SSE.ToolOrder) == 0 {
+				return "tool_use_no_tool"
+			}
+			// A named tool whose arguments came through empty lost its argument
+			// stream. Some no-argument tools legitimately take {}, so this is a
+			// weaker signal than the above — but worth surfacing rather than hiding.
+			if c.SSE.StopReason == "tool_use" && c.SSE.AnyToolArgsEmpty() {
+				return "tool_args_empty"
 			}
 			if c.SSE.StopReason == "end_turn" && !c.SSE.HasAnswer() {
 				return "stop_no_answer"
 			}
 			return "clean_stop:" + c.SSE.StopReason
 		}
+		// The end event arrived but no stop_reason ever did. A real Anthropic stream
+		// always carries one in message_delta, so the stream was assembled wrong:
+		// the terminator survived while the metadata that explains it did not.
+		if c.SSE.GotStop {
+			return "stop_no_reason"
+		}
 		// A long idle gap before the end is the more specific, more useful signal
 		// (the classic hang-then-die 断流), so it wins over a bare truncation.
 		if hadStall {
 			return "stalled_then_close"
 		}
-		if c.UpstrEnded && !c.SSE.GotStop {
+		if c.UpstrEnded {
 			return "truncated_no_stop" // relay ended stream with no message_stop
 		}
 	}
@@ -126,9 +156,19 @@ func VerdictZH(verdict string) (icon, label, cause string) {
 		}
 		return "✔", "正常", "回答完整收尾（stop_reason=" + reason + "）"
 	case verdict == "stop_no_answer":
-		return "⚠", "疑似断流·假收尾", "流带了结束事件(end_turn)却只有思考、没有正文也没有工具调用——中转可能把上游截断的流伪造成了正常收尾(Kiro-Go #146)"
+		return "⚠", "疑似断流·假收尾", "流带了结束事件(end_turn)却只有思考、没有正文也没有工具调用——中转可能把上游截断的流伪造成了正常收尾"
 	case verdict == "tool_args_incomplete":
-		return "⚠", "疑似断流·工具参数残缺", "工具调用带了非空参数但 JSON 解析失败——中转可能把工具参数流拆断或截断了(Kiro-Go #145)"
+		return "⚠", "疑似断流·工具参数残缺", "工具调用带了非空参数但 JSON 解析失败——中转可能把工具参数流拆断或截断了"
+	case verdict == "tool_use_no_tool":
+		return "⚠", "疑似断流·假工具收尾", "流声称因调用工具而结束(tool_use)却没有任何工具块——自相矛盾，中转很可能伪造了收尾"
+	case verdict == "tool_args_empty":
+		return "⚠", "疑似断流·工具参数为空", "工具有名字但参数是空的——参数流可能被丢掉了（少数无参工具本就为空，需结合工具名判断）"
+	case verdict == "stop_no_reason":
+		return "⚠", "疑似断流·收尾缺元数据", "收到了结束事件但整个流没有 stop_reason——中转拼装流时丢掉了说明结束原因的那部分"
+	case verdict == "non_stream_ok":
+		return "✔", "正常(非流式)", "非流式请求完整返回——不发结束事件是正常的"
+	case verdict == "non_stream_incomplete":
+		return "✖", "断流·响应体不全", "非流式响应在读完前就断了——响应体不完整"
 	case verdict == "count_tokens_ok":
 		return "✔", "计数正常", "count_tokens 正常返回——这是 Claude Code 判断是否自动压缩的依据"
 	case verdict == "count_tokens_incomplete":
@@ -152,6 +192,12 @@ func VerdictZH(verdict string) (icon, label, cause string) {
 		return "·", "客户端关闭", "Claude Code 或你主动关掉了连接（通常正常）"
 	case verdict == "upstream_error":
 		return "✖", "连接上游失败", "连不上中转——DNS/TCP/TLS 或中转宕机"
+	case verdict == "upstream_end":
+		return "✖", "断流·上游提前结束", "上游关闭了连接，但流没有正常收尾——中转或上游提前结束"
+	case verdict == "client_write_error":
+		return "·", "写回客户端失败", "往 Claude Code 回写数据时出错——客户端已经不再接收"
+	case verdict == "unknown":
+		return "?", "无法判定", "现有信息不足以判断——请查看 jsonl 里这条连接的完整记录"
 	default:
 		return "·", verdict, ""
 	}

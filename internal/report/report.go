@@ -243,17 +243,30 @@ func Run(logDir string, args []string) {
 		}
 	}
 
-	// Suspected disconnects.
+	// Suspected disconnects. Verdicts that mean "this completed fine" are listed
+	// explicitly and short-circuit: a non-streaming answer closes from the server
+	// side and can be under 200 bytes, so the heuristics below would otherwise
+	// flag every healthy count_tokens and non-streamed reply.
 	var suspicious []logEvent
 	for _, c := range primaryCloses {
+		switch {
+		case strings.HasPrefix(c.Verdict, "clean_stop:"),
+			c.Verdict == "non_stream_ok",
+			c.Verdict == "count_tokens_ok",
+			c.Verdict == "client_closed_first":
+			continue
+		}
 		bad := len(c.Stalls) > 0 ||
 			strings.Contains(c.Verdict, "reset") ||
 			strings.Contains(c.Verdict, "timeout") ||
 			strings.Contains(c.Verdict, "error") ||
 			strings.Contains(c.Verdict, "truncated") ||
 			strings.Contains(c.Verdict, "stalled") ||
+			strings.Contains(c.Verdict, "incomplete") ||
 			c.Verdict == "stop_no_answer" ||
-			c.Verdict == "tool_args_incomplete" ||
+			c.Verdict == "tool_use_no_tool" ||
+			c.Verdict == "tool_args_empty" ||
+			c.Verdict == "stop_no_reason" ||
 			(c.SSE != nil && c.SSE.Events > 0 && !c.SSE.GotStop) ||
 			(c.ClosedBy == "server" && c.BytesDown < 200)
 		if bad {
@@ -330,10 +343,15 @@ func Run(logDir string, args []string) {
 
 	fmt.Printf("\n--- reading the verdicts ---\n")
 	fmt.Println("  truncated_no_stop                 : relay ENDED the SSE stream with no message_stop — silent 断流, the relay's fault.")
-	fmt.Println("  stop_no_answer                    : relay sent a clean end_turn but delivered only thinking, no answer text or tool call — a likely FORGED completion (Kiro-Go #146). Suspect 断流 disguised as success.")
-	fmt.Println("  tool_args_incomplete              : a tool call's non-empty arguments failed to parse as JSON — relay split/truncated the tool stream (Kiro-Go #145).")
+	fmt.Println("  stop_no_answer                    : relay sent a clean end_turn but delivered only thinking, no answer text or tool call — a likely FORGED completion. Suspect 断流 disguised as success.")
+	fmt.Println("  tool_args_incomplete              : a tool call's non-empty arguments failed to parse as JSON — relay split/truncated the tool stream.")
+	fmt.Println("  tool_use_no_tool                  : stop_reason=tool_use but the stream carried no tool block at all — self-contradictory, so the completion was very likely forged.")
+	fmt.Println("  tool_args_empty                   : a named tool arrived with empty arguments — its argument stream was probably dropped (a few no-arg tools legitimately take {}).")
+	fmt.Println("  stop_no_reason                    : message_stop arrived but no stop_reason ever did — the stream was assembled wrong, terminator without the metadata.")
 	fmt.Println("  clean_stop:end_turn               : normal, complete response (relay sent a proper stop_reason).")
 	fmt.Println("  clean_stop:max_tokens             : hit the output token cap — not a disconnect, raise max_tokens.")
+	fmt.Println("  non_stream_ok                     : a \"stream\":false request returned its whole JSON body — normal (it never sends message_stop).")
+	fmt.Println("  non_stream_incomplete             : a non-streaming response was cut off before the body finished.")
 	fmt.Println("  sse_error:<type>                  : relay sent an explicit SSE error event (see bodySample).")
 	fmt.Println("  server_reset / stalled_then_reset : upstream dropped the stream — server or network side.")
 	fmt.Println("  stalled_then_close                : stream went idle then ended — classic 断流.")

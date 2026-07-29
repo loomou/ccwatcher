@@ -103,8 +103,11 @@ Each connection gets a **verdict** describing how the stream ended:
 | verdict | meaning |
 | --- | --- |
 | `clean_stop:<reason>` | ended with `message_stop` (`end_turn`, `tool_use`, ...) |
-| `stop_no_answer` | clean `end_turn` but only thinking — no answer text or tool call. A likely forged completion where a relay mis-read a truncated upstream stream (Kiro-Go #146) |
-| `tool_args_incomplete` | a tool call's non-empty arguments failed to parse as JSON — relay split/truncated the tool stream (Kiro-Go #145) |
+| `stop_no_answer` | clean `end_turn` but only thinking — no answer text or tool call, a likely forged completion |
+| `tool_args_incomplete` | a tool call's non-empty arguments failed to parse as JSON — the tool stream was split or truncated |
+| `tool_use_no_tool` | `stop_reason=tool_use` but no tool block at all — self-contradictory, so very likely forged |
+| `tool_args_empty` | a named tool arrived with empty arguments — its argument stream was probably dropped |
+| `stop_no_reason` | `message_stop` arrived but no `stop_reason` ever did — the stream was assembled wrong |
 | `truncated_no_stop` | stream body ended with no `message_stop` — the silent disconnect |
 | `stalled_then_close` | went idle past the stall threshold, then FIN |
 | `stalled_then_reset` | went idle, then TCP RST |
@@ -116,6 +119,9 @@ Each connection gets a **verdict** describing how the stream ended:
 | `upstream_error` | the proxy couldn't complete the upstream request |
 | `count_tokens_ok` | a `/v1/messages/count_tokens` request returned normally |
 | `count_tokens_incomplete` | a count_tokens request ended without an `input_tokens` count |
+| `non_stream_ok` | a `"stream":false` request returned its whole JSON body — normal (it never sends `message_stop`) |
+| `non_stream_incomplete` | a non-streaming response was cut off before the body finished |
+| `upstream_end` | upstream closed the connection without the stream ending properly |
 
 `--analyze` aggregates these across a day's log and groups HTTP-error responses so
 patterns stand out — a run of 502/504 points at the relay/gateway, 429 at rate

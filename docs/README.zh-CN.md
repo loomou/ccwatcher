@@ -96,8 +96,11 @@ ccwatcher-2026-07-28.2.jsonl
 | --- | --- |
 | `clean_stop:<reason>` | 以 `message_stop` 正常结束（`end_turn`、`tool_use` 等） |
 | `truncated_no_stop` | 流体结束但没有 `message_stop`——即静默断流 |
-| `stop_no_answer` | 带了正常的 `end_turn` 结束事件，却只有思考、没有正文也没有工具调用——疑似中转把上游截断的流伪造成了正常收尾（Kiro-Go #146） |
-| `tool_args_incomplete` | 工具调用带了非空参数但 JSON 解析失败——中转可能把工具参数流拆断或截断了（Kiro-Go #145） |
+| `stop_no_answer` | 带了正常的 `end_turn` 结束事件，却只有思考、没有正文也没有工具调用——疑似中转把上游截断的流伪造成了正常收尾 |
+| `tool_args_incomplete` | 工具调用带了非空参数但 JSON 解析失败——中转可能把工具参数流拆断或截断了 |
+| `tool_use_no_tool` | `stop_reason=tool_use` 却没有任何工具块——自相矛盾，收尾很可能是伪造的 |
+| `tool_args_empty` | 工具有名字但参数为空——参数流可能被丢掉了（少数无参工具本就为空） |
+| `stop_no_reason` | 收到了 `message_stop` 但整个流没有 `stop_reason`——流被拼装错了 |
 | `stalled_then_close` | 空闲超过卡顿阈值后 FIN |
 | `stalled_then_reset` | 空闲后收到 TCP RST |
 | `server_reset` | 上游发来 TCP RST |
@@ -108,6 +111,9 @@ ccwatcher-2026-07-28.2.jsonl
 | `upstream_error` | 代理无法完成上游请求 |
 | `count_tokens_ok` | `count_tokens` 正常返回（普通 JSON，非流式，不参与断流判定） |
 | `count_tokens_incomplete` | `count_tokens` 响应未拿到 `input_tokens` |
+| `non_stream_ok` | `"stream":false` 的请求完整返回了 JSON 响应体——正常（本来就不发结束事件） |
+| `non_stream_incomplete` | 非流式响应在读完响应体前就断了 |
+| `upstream_end` | 上游关闭了连接，但流没有正常收尾 |
 
 `--analyze` 会把这些判定按当天日志汇总，并对 HTTP 错误响应分组，让规律一目了然——连续的 502/504 指向
 relay/网关，429 指向限流，401/403 指向鉴权。
