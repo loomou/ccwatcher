@@ -415,6 +415,29 @@ func (s *SSEState) OutputTokens() int {
 	return s.StartOutputTokens
 }
 
+// shortOutputTokens is the floor below which a clean end_turn answer is
+// suspiciously terse. A genuine "done" reply runs a handful of tokens; a forged
+// or degraded completion that a relay substitutes for real work is often just as
+// short, so the count alone can't separate them — which is exactly why ShortAnswer
+// is a weak signal, never a verdict.
+const shortOutputTokens = 40
+
+// ShortAnswer reports whether the turn ended cleanly on end_turn with a real but
+// very short answer and no tool call. This is a WEAK signal: a terse reply is
+// perfectly normal on its own, so it must never become a verdict or enter the
+// suspected list. It earns attention only as corroboration — when a run already
+// shows a hard forged-completion signal (stop_no_answer / forged_stop), a cluster
+// of short end_turns suggests the relay is degrading completions rather than
+// dropping them. Requires a real output count (>0): a stream that carried no usage
+// says nothing about length. GotText with no tool is what a clean end_turn is.
+func (s *SSEState) ShortAnswer() bool {
+	if s.StopReason != "end_turn" || len(s.ToolOrder) > 0 || !s.GotText {
+		return false
+	}
+	out := s.OutputTokens()
+	return out > 0 && out < shortOutputTokens
+}
+
 // textTailMax caps how many trailing runes of answer text TextTail keeps. Big
 // enough to show the last sentence and its ending punctuation, small enough to
 // stay a log field rather than a body dump.

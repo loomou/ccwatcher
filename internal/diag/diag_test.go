@@ -836,3 +836,61 @@ func TestConnStat_BufferedStreamNotAVerdict(t *testing.T) {
 		t.Fatalf("buffered timing must not change the verdict; got %q, want clean_stop:end_turn", v)
 	}
 }
+
+// A clean end_turn with a real but very short answer and no tool call is a weak
+// signal. ShortAnswer must fire so the report can correlate it — but it must never
+// change the verdict, which stays a clean stop.
+func TestSSE_ShortAnswer(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.ShortAnswer() {
+		t.Fatalf("expected ShortAnswer=true (5 output tokens, clean end_turn, no tool)")
+	}
+	// THE RED LINE: a short answer is a weak signal, not a disconnect.
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "clean_stop:end_turn" {
+		t.Fatalf("short answer must not change the verdict; got %q, want clean_stop:end_turn", v)
+	}
+}
+
+// A long answer is not short, however it ended.
+func TestSSE_ShortAnswer_LongIsClean(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"a real answer\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":250}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.ShortAnswer() {
+		t.Fatalf("expected ShortAnswer=false (250 output tokens)")
+	}
+}
+
+// A tool call is real work, not a terse reply, so a short-token tool_use turn is
+// never a short answer — this keeps the signal off every quick tool call.
+func TestSSE_ShortAnswer_ToolCallIsClean(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"Bash\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":8}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.ShortAnswer() {
+		t.Fatalf("expected ShortAnswer=false (a tool call is not a terse answer)")
+	}
+}
+
+// With no usage payload the output count is unknown, so length says nothing and
+// ShortAnswer must stay false rather than firing on a zero it can't trust.
+func TestSSE_ShortAnswer_NoUsageIsClean(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Done.\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.ShortAnswer() {
+		t.Fatalf("expected ShortAnswer=false (no usage, output count unknown)")
+	}
+}

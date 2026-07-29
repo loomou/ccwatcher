@@ -67,6 +67,10 @@ type sseLogView struct {
 	// into its own answer text (the "user Tool results:" phenomenon). Never a
 	// verdict — the stream closed clean; it feeds a session-level annotation only.
 	EchoSuspected bool `json:"echoSuspected"`
+	// ShortAnswer marks a clean end_turn whose answer was real but very short, with
+	// no tool call. A weak signal, never a verdict: it earns attention only when a
+	// run already shows a hard forged-completion signal.
+	ShortAnswer bool `json:"shortAnswer"`
 }
 
 type usageLogView struct {
@@ -123,6 +127,11 @@ const (
 	bufferedByteFloor = 512
 	bufferedWindowMS  = 200
 )
+
+// shortAnswerTokens mirrors diag's shortOutputTokens so the report can name the
+// threshold it is describing. The classification itself is done in diag (logged
+// as sse.shortAnswer); this is only for the printed line.
+const shortAnswerTokens = 40
 
 type kv struct {
 	k string
@@ -388,6 +397,41 @@ func Run(logDir string, args []string) {
 		for _, c := range buffered[start:] {
 			fmt.Printf("  #%d %s  %s  window=%dms down=%.1fKB\n",
 				c.ID, c.TS, c.Verdict, c.StreamWinMS, float64(c.BytesDown)/1024)
+		}
+	}
+
+	// Weak signals: short clean end_turns. A terse answer is normal on its own, so
+	// this is NEVER a verdict and NEVER enters the suspected list. It is reported
+	// only as corroboration: when the run already carries a hard forged-completion
+	// signal (stop_no_answer / forged_stop:* / tool_use_no_tool), a cluster of very
+	// short end_turns suggests the relay is degrading completions — substituting
+	// terse or empty replies for real work — rather than dropping streams outright.
+	// With no hard signal present, the count is shown as a plain FYI, explicitly
+	// labeled as not-a-disconnect, so it can't be misread as a problem on its own.
+	var shortAnswers int
+	for _, c := range primaryCloses {
+		if c.SSE != nil && c.SSE.ShortAnswer {
+			shortAnswers++
+		}
+	}
+	hardForged := 0
+	for _, c := range primaryCloses {
+		if c.Verdict == "stop_no_answer" || c.Verdict == "tool_use_no_tool" ||
+			strings.HasPrefix(c.Verdict, "forged_stop:") {
+			hardForged++
+		}
+	}
+	if shortAnswers > 0 {
+		fmt.Printf("\n--- weak signals: short answers (%d clean end_turn(s)) ---\n", shortAnswers)
+		if hardForged > 0 {
+			fmt.Printf("  %d clean end_turn(s) delivered under %d output tokens, alongside %d hard\n", shortAnswers, shortAnswerTokens, hardForged)
+			fmt.Printf("  forged-completion verdict(s) this run → the relay may be degrading completions\n")
+			fmt.Printf("  (substituting terse replies for real work), not only dropping streams. Read the\n")
+			fmt.Printf("  suspected list above together with these.\n")
+		} else {
+			fmt.Printf("  %d clean end_turn(s) delivered under %d output tokens. On their own these are\n", shortAnswers, shortAnswerTokens)
+			fmt.Printf("  NOT disconnects — a terse answer is normal. Noted only so a later run with a\n")
+			fmt.Printf("  forged-completion signal has this baseline to compare against.\n")
 		}
 	}
 
