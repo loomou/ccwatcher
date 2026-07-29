@@ -54,6 +54,14 @@ type sseLogView struct {
 	UsageSource string        `json:"usageSource"`
 	UsageStart  *usageLogView `json:"usageStart"`
 	UsageFinal  *usageLogView `json:"usageFinal"`
+	// Protocol-fidelity fingerprints: session-level tells that the relay unpacks
+	// and re-serializes the Anthropic protocol rather than forwarding it. Never a
+	// verdict — they fire on healthy and broken streams alike; they only feed the
+	// session-level note that the relay's stop_reason and usage are its own.
+	IDShape          string `json:"idShape"`
+	MissingStopSeq   bool   `json:"missingStopSeq"`
+	KeysAlphabetical bool   `json:"keysAlphabetical"`
+	SawPing          bool   `json:"sawPing"`
 }
 
 type usageLogView struct {
@@ -243,6 +251,59 @@ func Run(logDir string, args []string) {
 			fmt.Printf("  ⚠ %d/%d stream(s) reported different usage in message_start vs message_delta\n", mismatched, withUsage)
 			fmt.Printf("    → the relay is rewriting usage; treat its token counts and stop_reason as assertions, not upstream signals\n")
 		}
+	}
+
+	// Protocol fidelity. These fingerprints tell whether the relay forwards
+	// Anthropic's bytes or unpacks and re-serializes every event. They fire on
+	// healthy and broken streams alike, so they are deliberately NOT verdicts and
+	// never enter the suspected-disconnect list — a signal that triggers on every
+	// stream classifies nothing. Their worth is this one session-level conclusion:
+	// if the relay is rewriting the protocol, then its stop_reason and usage are
+	// the relay's own assertions, not observations of what the upstream sent — which
+	// reframes every "clean_stop:end_turn" as unverifiable. Reported as ratios
+	// (n/total) so a mix (some forwarded, some rewritten) stays visible rather than
+	// collapsing to a yes/no.
+	var fidStreams, keysAlpha, uuidIDs, missingStopSeq, sawPing int
+	for _, c := range primaryCloses {
+		if c.SSE == nil || c.SSE.Events == 0 {
+			continue
+		}
+		fidStreams++
+		if c.SSE.KeysAlphabetical {
+			keysAlpha++
+		}
+		if c.SSE.IDShape == "uuid" {
+			uuidIDs++
+		}
+		if c.SSE.MissingStopSeq {
+			missingStopSeq++
+		}
+		if c.SSE.SawPing {
+			sawPing++
+		}
+	}
+	if fidStreams > 0 && (keysAlpha > 0 || uuidIDs > 0 || missingStopSeq > 0 || mismatched > 0) {
+		fmt.Printf("\n--- relay protocol fidelity (%d stream(s)) ---\n", fidStreams)
+		if keysAlpha > 0 {
+			fmt.Printf("  %d/%d  SSE JSON keys in alphabetical order (re-serialized via a map, not forwarded)\n", keysAlpha, fidStreams)
+		}
+		if uuidIDs > 0 {
+			fmt.Printf("  %d/%d  message id is a UUID, not Anthropic's msg_ form (relay re-signed it)\n", uuidIDs, fidStreams)
+		}
+		if missingStopSeq > 0 {
+			fmt.Printf("  %d/%d  message_delta missing stop_sequence (a real Anthropic delta always carries it)\n", missingStopSeq, fidStreams)
+		}
+		if mismatched > 0 {
+			fmt.Printf("  %d/%d  usage differs between message_start and message_delta (relay rewrote the counts)\n", mismatched, withUsage)
+		}
+		// A relay that forwards bytes keeps Anthropic's periodic pings; near-total
+		// absence corroborates buffering + re-emission, so note it as supporting,
+		// not decisive.
+		if sawPing == 0 {
+			fmt.Printf("  0/%d  streams carried an event: ping (a byte-forwarding relay would relay Anthropic's)\n", fidStreams)
+		}
+		fmt.Printf("  → this relay rewrites the Anthropic protocol; its stop_reason and usage are its own\n")
+		fmt.Printf("    assertions, not raw upstream signals — a \"clean_stop:end_turn\" here is unverifiable\n")
 	}
 
 	// count_tokens requests: what Claude Code asked the relay for when deciding

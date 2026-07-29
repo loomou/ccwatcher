@@ -160,6 +160,30 @@ recorded as a structured `countTokens` field in the `.jsonl` event, shown as
 requests** section by `--analyze`. If this count looks far below the real context
 size, that is a lead for "auto-compaction never fires".
 
+### Relay protocol fidelity
+
+A relay may forward Anthropic's bytes untouched, or it may unpack every SSE event
+and re-serialize it — re-signing message ids, dropping fields Anthropic always
+sends, reordering JSON keys, rewriting usage. ccwatcher records four fingerprints
+of a re-serializing relay, per stream, in the `.jsonl` event under `sse`:
+
+- `idShape` — the `message.id` form: `anthropic` (`msg_…`), `uuid` (a re-signed
+  id), or `other`;
+- `missingStopSeq` — a `message_delta` arrived whose `delta` lacked `stop_sequence`
+  (a real Anthropic delta always carries it, `null` when unused);
+- `keysAlphabetical` — every multi-key event object arrived with keys in
+  alphabetical order, the shape a Go map produces on re-encode;
+- `sawPing` — the stream carried at least one `event: ping` (a byte-forwarding
+  relay relays Anthropic's periodic pings).
+
+These fire on healthy and broken streams alike, so they are **never** a verdict and
+never enter the suspected-disconnect list — a signal that triggers on every stream
+classifies nothing. Their worth is one session-level conclusion `--analyze` prints
+under a **relay protocol fidelity** section: if the relay is rewriting the protocol,
+then its `stop_reason` and `usage` are the relay's own assertions, not observations
+of what the upstream sent — which reframes every `clean_stop:end_turn` from that
+relay as unverifiable.
+
 ### Body capture and `MON_BODY`
 
 `MON_BODY` controls how much request/response body ends up in the log (default

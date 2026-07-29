@@ -136,6 +136,23 @@ relay/网关，429 指向限流，401/403 指向鉴权。
 `--analyze` 会把当天到主机的所有流的 token 汇总，单列一段展示输入、输出、缓存和总量。若某个流在首个
 usage 到达前就被截断，它不计入用量统计。
 
+### 中转协议保真度
+
+中转可以原封不动转发 Anthropic 的字节，也可以把每个 SSE 事件拆开再重新序列化——重签 message id、丢掉
+Anthropic 一定会发的字段、重排 JSON 键、改写用量。ccwatcher 按流记录四个"重新序列化中转"的指纹，写在
+JSONL 事件的 `sse` 下：
+
+- `idShape` —— `message.id` 的形态：`anthropic`（`msg_…`）、`uuid`（被重签过的 id）或 `other`；
+- `missingStopSeq` —— 收到的某个 `message_delta` 的 `delta` 里缺 `stop_sequence`（真正的 Anthropic
+  delta 一定带它，不用时为 `null`）；
+- `keysAlphabetical` —— 每个多键事件对象的键都按字母序到达，正是 Go map 重新编码时产生的形态；
+- `sawPing` —— 流里至少出现过一次 `event: ping`（按字节转发的中转会把 Anthropic 的周期性 ping 一并转发）。
+
+这些指纹在健康流和断流上都会出现，所以它们**绝不**是判定结果，也绝不进入疑似断流列表——一个在每条流上
+都触发的信号什么也分类不了。它们的价值在于 `--analyze` 打印的一条会话级结论，单列在**中转协议保真度**
+一段下：如果中转正在改写协议，那么它报出的 `stop_reason` 和 `usage` 就是中转自己的断言，而非对上游实际
+所发内容的观测——这会把来自该中转的每一个 `clean_stop:end_turn` 重新框定为不可验证。
+
 ### 请求体捕获与 `MON_BODY`
 
 `MON_BODY` 控制日志中记录多少请求/响应体（默认 `full`）：
