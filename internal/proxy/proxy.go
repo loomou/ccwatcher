@@ -408,6 +408,12 @@ func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
 		if stat.SSE.EchoSuspected() {
 			sseMap["echoSuspected"] = true
 		}
+		// shortAnswer: a clean end_turn with a real but very short answer and no
+		// tool call. A weak signal — a terse reply is normal — so it is logged for
+		// the report to correlate, never a verdict on its own.
+		if stat.SSE.ShortAnswer() {
+			sseMap["shortAnswer"] = true
+		}
 		m["sse"] = sseMap
 	}
 	if stat.IsCountTokens {

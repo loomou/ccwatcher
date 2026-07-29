@@ -224,6 +224,19 @@ faked. It matters because a stream that never actually streamed defeats incremen
 rendering and hides upstream stalls behind the relay's buffer, so it is surfaced in
 its own section rather than the suspected-disconnect list.
 
+### Weak signals: short answers
+
+A stream that ends cleanly on `end_turn` with a real but very short answer (under 40
+output tokens) and no tool call is recorded as `sse.shortAnswer`. This is a **weak**
+signal and is **never** a verdict or in the suspected-disconnect list: a terse reply
+is perfectly normal on its own. It earns attention only as corroboration — when a run
+already carries a hard forged-completion verdict (`stop_no_answer`, `forged_stop:*`,
+`tool_use_no_tool`), a cluster of short `end_turn`s suggests the relay is *degrading*
+completions (substituting terse or empty replies for real work) rather than dropping
+streams outright. `--analyze` prints a **weak signals: short answers** line that says
+which reading applies: with a hard signal present it points you to read the two
+together; with none, it is labeled a not-a-disconnect baseline for comparison.
+
 ### Body capture and `MON_BODY`
 
 `MON_BODY` controls how much request/response body ends up in the log (default
