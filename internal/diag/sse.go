@@ -67,6 +67,15 @@ type SSEState struct {
 	ThinkChars  int
 	textTailBuf []rune
 
+	// Echo-detection buffer: the head of the answer text, capped at echoScanMax
+	// runes. Kept only to scan for the harness-envelope fingerprints that mark the
+	// model having transcribed a forged tool result into its own turn — the "user
+	// Tool results:" phenomenon (see EchoSuspected). Transient during parsing; only
+	// the resulting boolean is ever logged, never the text, so this respects
+	// MON_BODY=meta. The head is enough: the flattened-transcript envelope appears
+	// at the very start of the turn or right after a short preamble.
+	echoHeadBuf []rune
+
 	// tool_use tracking: a content_block_start with type "tool_use" names the
 	// tool; its arguments stream in as input_json_delta chunks on the same index.
 	// We keep them keyed by block index so we can report, per tool call, the name
@@ -422,6 +431,16 @@ func (s *SSEState) addText(txt string) {
 	if len(s.textTailBuf) > textTailMax {
 		s.textTailBuf = s.textTailBuf[len(s.textTailBuf)-textTailMax:]
 	}
+	// Keep the head for echo detection, but stop growing once past the cap: the
+	// envelope this scans for sits at the start of the turn, so the head is all
+	// that matters and an unbounded buffer would defeat the point of not holding
+	// the body.
+	if len(s.echoHeadBuf) < echoScanMax {
+		s.echoHeadBuf = append(s.echoHeadBuf, r...)
+		if len(s.echoHeadBuf) > echoScanMax {
+			s.echoHeadBuf = s.echoHeadBuf[:echoScanMax]
+		}
+	}
 }
 
 // TextTail returns the last stretch of answer text the stream carried, up to
@@ -456,6 +475,118 @@ func (s *SSEState) DanglingText() bool {
 	}
 	last := []rune(tail)
 	return strings.ContainsRune(danglingTail, last[len(last)-1])
+}
+
+// echoScanMax caps how many leading runes of answer text echoHeadBuf keeps for
+// echo detection. The harness-envelope fingerprint sits at the very start of the
+// turn (or just after a one-line preamble), so a few hundred runes is plenty;
+// keeping it small means the buffer never approaches holding the body.
+const echoScanMax = 600
+
+// EchoSuspected reports whether the model transcribed a forged tool result into
+// its own answer text — the "user Tool results:" phenomenon. When a relay
+// flattens the structured Messages conversation into a plain-text transcript and
+// forgets to set a role-boundary stop sequence, the backend model keeps writing
+// past its own turn: it emits a literal "user" role marker, then a fabricated
+// "Tool results:" block ([Bash]/[Read]/… output, line-numbered file echoes), and
+// sometimes swings back into another assistant turn. Claude Code receives a
+// plain end_turn with no runnable tool, and the user sees a tool call that
+// silently went nowhere.
+//
+// This is NOT a disconnect and must never enter the verdict or the suspected
+// list: the stream genuinely closed clean, and stop_reason=end_turn is correct —
+// forging the tool result and ending on end_turn are two faces of the same event.
+// It is a session-level annotation only.
+//
+// The test is deliberately conservative to keep false positives near zero:
+//   - the turn made no real tool call (len(ToolOrder) == 0) — a genuine tool_use
+//     turn is the normal case and never carries this envelope; and
+//   - the head of the answer text shows a harness-envelope fingerprint: a literal
+//     "user"/"assistant" role marker on its own line, a "Tool results:" header, or
+//     a bracketed tool tag ([Read]/[Bash]/…) paired with a line-numbered echo.
+func (s *SSEState) EchoSuspected() bool {
+	if !s.GotText || len(s.ToolOrder) > 0 {
+		return false
+	}
+	head := string(s.echoHeadBuf)
+	if head == "" {
+		return false
+	}
+	if hasEnvelopeHeader(head) {
+		return true
+	}
+	// A bracketed tool tag alone is weak (an answer may legitimately mention
+	// "[Bash]"), so require it to be corroborated by a line-numbered echo — the
+	// shape of a Read result the model reproduced rather than actually read.
+	return hasToolTag(head) && hasLineNumberedEcho(head)
+}
+
+// roleMarkers are the literal transcript role labels a flattened relay leaks. A
+// real assistant answer never emits one of these on its own line; their presence
+// means the model wrote across a role boundary.
+var roleMarkers = []string{"user", "assistant"}
+
+// hasEnvelopeHeader reports whether the text carries the strongest echo tells: a
+// "Tool results:" header or a bare role marker ("user"/"assistant") on its own
+// line. Both are transcript scaffolding that only appears when the model
+// continued a flattened conversation past its own turn.
+func hasEnvelopeHeader(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "Tool results:" {
+			return true
+		}
+		for _, m := range roleMarkers {
+			if t == m {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasToolTag reports whether any line starts with a bracketed tool tag like
+// "[Read]" or "[Bash]" — the label a flattened relay renders in front of a
+// tool result. A leading "[Word]" token is the shape; the corroboration in
+// EchoSuspected keeps it from firing on prose that merely cites a tool.
+func hasToolTag(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if len(t) < 3 || t[0] != '[' {
+			continue
+		}
+		end := strings.IndexByte(t, ']')
+		if end < 2 {
+			continue
+		}
+		allLetters := true
+		for _, r := range t[1:end] {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+				allLetters = false
+				break
+			}
+		}
+		if allLetters {
+			return true
+		}
+	}
+	return false
+}
+
+// hasLineNumberedEcho reports whether any line begins with a number followed by a
+// tab — the "123\t<source>" shape a Read result carries. A model reproducing this
+// is reciting a file it never actually opened.
+func hasLineNumberedEcho(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		i := 0
+		for i < len(line) && line[i] >= '0' && line[i] <= '9' {
+			i++
+		}
+		if i > 0 && i < len(line) && line[i] == '\t' {
+			return true
+		}
+	}
+	return false
 }
 
 // checkFidelity records the protocol-fidelity fingerprints from one data event:
