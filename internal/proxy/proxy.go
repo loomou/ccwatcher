@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"ccwatcher/internal/config"
 	"ccwatcher/internal/diag"
@@ -144,14 +145,12 @@ func (p *Proxy) handleRequest(client net.Conn, req *http.Request) bool {
 	stat.BytesUp = int64(len(reqBody))
 
 	// Capture the request body when full-body logging is on. Cap it so a large
-	// context or tool-result payload can't blow up the log line; keep the head,
-	// which holds the system prompt and the start of the conversation.
+	// context or tool-result payload can't blow up the log line, but keep BOTH
+	// ends: the head holds the system prompt and tool definitions, the tail holds
+	// the current user turn — the two things worth seeing, and single-ended
+	// sampling would drop one of them.
 	if p.Cfg.BodyMode == "full" && len(reqBody) > 0 {
-		s := string(reqBody)
-		if len(s) > 8000 {
-			s = s[:8000]
-		}
-		stat.ReqSample = s
+		stat.ReqSample = sampleHeadTail(string(reqBody), 5000, 3000)
 	}
 
 	// Build the upstream request to the real relay over normal TLS.
@@ -278,19 +277,14 @@ func (p *Proxy) handleRequest(client net.Conn, req *http.Request) bool {
 	}
 
 	if p.Cfg.BodyMode == "full" {
-		s := bodyBuf.String()
-		if len(s) > 4000 {
-			s = s[len(s)-4000:]
-		}
-		stat.BodySample = s
+		// Keep both ends: the head holds message_start (initial usage, model) or an
+		// error's type, the tail holds how the stream actually ended — the decisive
+		// signal for a 断流. A single-ended cut would drop whichever one mattered.
+		stat.BodySample = sampleHeadTail(bodyBuf.String(), 2000, 2000)
 	} else if stat.Status >= 400 && bodyBuf.Len() > 0 {
-		// For an error response, the head of the body holds the error message;
-		// keep a short leading slice regardless of body mode.
-		s := bodyBuf.String()
-		if len(s) > 2000 {
-			s = s[:2000]
-		}
-		stat.BodySample = s
+		// For an error response the message lives at the head, so a leading slice is
+		// enough; keep it regardless of body mode.
+		stat.BodySample = headBytes(bodyBuf.String(), 2000)
 	}
 	p.finish(stat, start)
 
@@ -430,6 +424,51 @@ func dashIfEmpty(s string) string {
 		return "无"
 	}
 	return s
+}
+
+// sampleHeadTail returns a bounded sample of s that keeps BOTH its head and its
+// tail, with a self-describing marker naming how many bytes were dropped in
+// between. Single-ended sampling loses whichever end it omits: a request body cut
+// to its head hides the current user turn (the tail), a response body cut to its
+// tail hides the error type or message_start (the head). For anything longer than
+// head+tail we keep both ends and state exactly what's missing, so a reader never
+// mistakes a truncated sample for the whole body. Slicing is nudged to UTF-8 rune
+// boundaries so a multibyte character is never split. When s fits, it's returned
+// whole with no marker — the absence of the marker is itself the signal that
+// nothing was dropped.
+func sampleHeadTail(s string, head, tail int) string {
+	if len(s) <= head+tail {
+		return s
+	}
+	h := headBytes(s, head)
+	t := tailBytes(s, tail)
+	omitted := len(s) - len(h) - len(t)
+	return h + fmt.Sprintf("\n…[中间省略 %d 字节]…\n", omitted) + t
+}
+
+// headBytes returns the longest prefix of s that is at most n bytes and ends on a
+// UTF-8 rune boundary, so the slice never splits a multibyte character.
+func headBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// tailBytes returns the longest suffix of s that is at most n bytes and starts on
+// a UTF-8 rune boundary, so the slice never splits a multibyte character.
+func tailBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	start := len(s) - n
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 func writeGatewayError(client net.Conn) {
