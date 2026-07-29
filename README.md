@@ -158,10 +158,15 @@ size, that is a lead for "auto-compaction never fires".
 `MON_BODY` controls how much request/response body ends up in the log (default
 `full`):
 
-- `full` — record the head of both the decrypted **request** body (`reqSample`, up
-  to 8 KB) and the response body (`bodySample`, last 4 KB). The request head holds
-  the `system` prompt, the start of the conversation, and the tool definitions Claude
-  Code sends on each `/v1/messages` call.
+- `full` — record both the decrypted **request** body (`reqSample`) and the
+  response body (`bodySample`). Both keep BOTH ends when too long, with a
+  `…[中间省略 N 字节]…` marker naming exactly how many bytes were dropped, so a
+  truncated sample is never mistaken for the whole body. The request head holds the
+  `system` prompt and the tool definitions Claude Code sends on each `/v1/messages`
+  call, while its tail holds the current user turn; the response head holds
+  `message_start` (or an error's type) and its tail holds how the stream ended — the
+  decisive signal for a 断流. Slicing is nudged to UTF-8 rune boundaries so a
+  multibyte character is never split.
 - `meta` — record no request body, and only capture a short leading slice of a
   response body when the relay returns an HTTP error (the error JSON is the useful
   part).
