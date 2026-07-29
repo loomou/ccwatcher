@@ -25,6 +25,7 @@ type logEvent struct {
 	Host        string      `json:"host"`
 	Verdict     string      `json:"verdict"`
 	DurationMS  int64       `json:"durationMs"`
+	StreamWinMS int64       `json:"streamWindowMs"`
 	BytesDown   int64       `json:"bytesDown"`
 	ClosedBy    string      `json:"closedBy"`
 	Error       string      `json:"error"`
@@ -100,6 +101,28 @@ func (v *sseLogView) output() int {
 	}
 	return out
 }
+
+// bufferedStream reports whether a streaming response arrived as one buffered
+// burst rather than progressively: a non-trivial body delivered inside a stream
+// window under 200ms. This mirrors diag.ConnStat.BufferedStream, applied to the
+// logged fields. It is a timing tell, never a verdict — the response is complete
+// and correct, only its "streaming" was faked by a relay that collected the whole
+// upstream reply and replayed it at once. A stream must have actually happened
+// (an SSE event or two) for the window to mean anything.
+func (e *logEvent) bufferedStream() bool {
+	if e.SSE == nil || e.SSE.Events == 0 || e.BytesDown <= bufferedByteFloor {
+		return false
+	}
+	return e.StreamWinMS > 0 && e.StreamWinMS < bufferedWindowMS
+}
+
+// bufferedByteFloor / bufferedWindowMS bound bufferedStream, matching the diag
+// package's thresholds: over 512 bytes yet streaming for under 200ms looks like a
+// buffered replay rather than a progressive stream.
+const (
+	bufferedByteFloor = 512
+	bufferedWindowMS  = 200
+)
 
 type kv struct {
 	k string
@@ -336,6 +359,35 @@ func Run(logDir string, args []string) {
 		for _, c := range echoes[start:] {
 			fmt.Printf("  #%d %s  %s  out=%d chars in %d delta(s)\n",
 				c.ID, c.TS, c.Verdict, c.SSE.TextChars, c.SSE.TextDeltas)
+		}
+	}
+
+	// Buffered fake-streams: a sizable response delivered in a stream window under
+	// 200ms means the relay collected the whole upstream response and flushed it in
+	// one burst rather than forwarding tokens as they arrived. This is NOT a
+	// disconnect — the body is complete and correct — so it never enters the
+	// suspected list; it is surfaced here because a stream that never actually
+	// streamed defeats incremental rendering and hides upstream stalls behind the
+	// relay's buffer.
+	var buffered []logEvent
+	for _, c := range primaryCloses {
+		if c.bufferedStream() {
+			buffered = append(buffered, c)
+		}
+	}
+	if len(buffered) > 0 {
+		fmt.Printf("\n--- buffered fake-streams (%d stream(s)) ---\n", len(buffered))
+		fmt.Printf("  a sizable body arrived in a sub-200ms window — the relay buffered the whole\n")
+		fmt.Printf("  upstream response and flushed it at once, so \"streaming\" never actually\n")
+		fmt.Printf("  streamed. NOT a disconnect: the body is complete. It defeats incremental\n")
+		fmt.Printf("  rendering and hides upstream stalls behind the relay's buffer.\n")
+		start := 0
+		if len(buffered) > 10 {
+			start = len(buffered) - 10
+		}
+		for _, c := range buffered[start:] {
+			fmt.Printf("  #%d %s  %s  window=%dms down=%.1fKB\n",
+				c.ID, c.TS, c.Verdict, c.StreamWinMS, float64(c.BytesDown)/1024)
 		}
 	}
 

@@ -308,12 +308,17 @@ func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
 		"status":     stat.Status,
 		"ttfbMs":     stat.TTFBMS,
 		"durationMs": stat.DurationMS,
-		"bytesUp":    stat.BytesUp,
-		"bytesDown":  stat.BytesDown,
-		"stalls":     stat.Stalls,
-		"closedBy":   stat.ClosedBy,
-		"reason":     stat.Reason,
-		"verdict":    stat.Verdict,
+		// streamWindowMs is durationMs - ttfbMs: how long the body spent actually
+		// streaming after the first byte. Near-zero for a sizable body means the relay
+		// buffered the whole upstream response and flushed it in one burst — a fake
+		// stream. The report flags that; it is a timing tell, never a verdict.
+		"streamWindowMs": stat.StreamWindowMS(),
+		"bytesUp":        stat.BytesUp,
+		"bytesDown":      stat.BytesDown,
+		"stalls":         stat.Stalls,
+		"closedBy":       stat.ClosedBy,
+		"reason":         stat.Reason,
+		"verdict":        stat.Verdict,
 	}
 	if stat.ErrStr != "" {
 		m["error"] = stat.ErrStr

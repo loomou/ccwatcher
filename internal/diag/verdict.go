@@ -47,6 +47,47 @@ type ConnStat struct {
 	IsNonStream bool
 }
 
+// StreamWindowMS is the time the body actually spent streaming: total duration
+// minus time-to-first-byte. For a genuine token-by-token stream this is most of
+// the wall time (the model produces text as it goes); for a relay that buffered
+// the whole upstream response and then flushed it in one burst, the window
+// collapses to near zero — the bytes all arrived at once. Returns 0 when either
+// timestamp is missing rather than a negative window.
+func (c *ConnStat) StreamWindowMS() int64 {
+	if c.TTFBMS <= 0 || c.DurationMS <= 0 || c.DurationMS < c.TTFBMS {
+		return 0
+	}
+	return c.DurationMS - c.TTFBMS
+}
+
+// BufferedStream reports whether a streaming response arrived as one buffered
+// burst rather than progressively: a non-trivial body (bytesDown over the
+// threshold) delivered inside a stream window under 200ms. This is the
+// fingerprint of a relay that collected the entire upstream response and then
+// replayed it as "streaming" — the client sees a stream that never actually
+// streamed, which defeats incremental rendering and hides upstream stalls.
+//
+// This is NOT a disconnect and must never enter the verdict or the suspected
+// list: the response is complete and correct, only its timing is fake. It is a
+// report-level hint only. The byte floor keeps tiny responses (which legitimately
+// arrive in one read) from tripping it.
+func (c *ConnStat) BufferedStream() bool {
+	if !c.IsStream || c.BytesDown <= bufferedByteFloor {
+		return false
+	}
+	w := c.StreamWindowMS()
+	return w > 0 && w < bufferedWindowMS
+}
+
+// bufferedByteFloor / bufferedWindowMS bound BufferedStream: a response must
+// carry more than 512 bytes yet stream for under 200ms to look buffered. Below
+// the byte floor a single read is normal; above the window a stream is plausibly
+// progressive.
+const (
+	bufferedByteFloor = 512
+	bufferedWindowMS  = 200
+)
+
 // Classify turns the observed facts of one connection into a verdict code.
 func (c *ConnStat) Classify() string {
 	if c.SSE != nil && c.SSE.ErrorType != "" {

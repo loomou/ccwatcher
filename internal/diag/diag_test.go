@@ -769,3 +769,70 @@ func TestSSE_EchoSuspected_WordUserInProseIsClean(t *testing.T) {
 		t.Fatalf("expected EchoSuspected=false (\"user\" as a word, not a role marker line)")
 	}
 }
+
+// StreamWindowMS is duration minus TTFB — the time the body actually spent
+// streaming. A genuine progressive stream spends most of its wall time here.
+func TestConnStat_StreamWindowMS(t *testing.T) {
+	c := &ConnStat{TTFBMS: 300, DurationMS: 5300}
+	if w := c.StreamWindowMS(); w != 5000 {
+		t.Fatalf("StreamWindowMS = %d, want 5000", w)
+	}
+}
+
+// A missing or inverted timestamp yields 0, never a negative window.
+func TestConnStat_StreamWindowMS_Missing(t *testing.T) {
+	for _, c := range []*ConnStat{
+		{TTFBMS: 0, DurationMS: 5000},  // never got a first byte
+		{TTFBMS: 300, DurationMS: 0},   // never finished
+		{TTFBMS: 500, DurationMS: 300}, // inverted (clock skew / rounding)
+	} {
+		if w := c.StreamWindowMS(); w != 0 {
+			t.Errorf("StreamWindowMS(%+v) = %d, want 0", c, w)
+		}
+	}
+}
+
+// A sizable body delivered in a sub-200ms window is a buffered fake-stream: the
+// relay collected the whole upstream reply and flushed it at once. It is a timing
+// tell, never a verdict — the response is complete and correct.
+func TestConnStat_BufferedStream(t *testing.T) {
+	c := &ConnStat{IsStream: true, BytesDown: 4096, TTFBMS: 900, DurationMS: 950}
+	if !c.BufferedStream() {
+		t.Fatalf("expected BufferedStream=true (4KB in a 50ms window)")
+	}
+}
+
+// A progressive stream (a wide window) must not be flagged, however large.
+func TestConnStat_BufferedStream_ProgressiveIsClean(t *testing.T) {
+	c := &ConnStat{IsStream: true, BytesDown: 40960, TTFBMS: 300, DurationMS: 8300}
+	if c.BufferedStream() {
+		t.Fatalf("expected BufferedStream=false (40KB streamed over 8s)")
+	}
+}
+
+// A tiny body in a short window is normal (a single read), so the byte floor
+// keeps it from tripping. This is what keeps false positives down.
+func TestConnStat_BufferedStream_TinyBodyIsClean(t *testing.T) {
+	c := &ConnStat{IsStream: true, BytesDown: 200, TTFBMS: 900, DurationMS: 950}
+	if c.BufferedStream() {
+		t.Fatalf("expected BufferedStream=false (200 bytes is under the floor)")
+	}
+}
+
+// THE RED LINE: a buffered fake-stream is a timing observation, not a disconnect.
+// A stream that buffered but closed clean must still classify as a clean stop.
+func TestConnStat_BufferedStreamNotAVerdict(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"All done.\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	c := &ConnStat{IsStream: true, SSE: s, BytesDown: 4096, TTFBMS: 900, DurationMS: 950,
+		UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if !c.BufferedStream() {
+		t.Fatalf("expected BufferedStream=true for this fixture")
+	}
+	if v := c.Classify(); v != "clean_stop:end_turn" {
+		t.Fatalf("buffered timing must not change the verdict; got %q, want clean_stop:end_turn", v)
+	}
+}

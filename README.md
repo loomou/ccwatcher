@@ -209,6 +209,21 @@ surfaces these under a **forged tool-result echoes** section, separate from the
 suspected-disconnect list, because a run peppered with them means the relay is
 flattening the conversation rather than dropping streams.
 
+### Buffered fake-streams
+
+Every `conn_close` event carries `streamWindowMs` — `durationMs` minus `ttfbMs`, the
+time the body spent actually streaming after the first byte arrived. A genuine
+token-by-token stream spends most of its wall time here (the model produces text as
+it goes). A relay that collected the entire upstream response and then flushed it in
+one burst leaves this near zero: all the bytes landed at once.
+
+`--analyze` flags a stream as a **buffered fake-stream** when a sizable body (over
+512 bytes) arrived inside a window under 200ms. This is **not** a disconnect and is
+**never** a verdict — the body is complete and correct, only its "streaming" was
+faked. It matters because a stream that never actually streamed defeats incremental
+rendering and hides upstream stalls behind the relay's buffer, so it is surfaced in
+its own section rather than the suspected-disconnect list.
+
 ### Body capture and `MON_BODY`
 
 `MON_BODY` controls how much request/response body ends up in the log (default
