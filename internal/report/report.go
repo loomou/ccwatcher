@@ -62,6 +62,10 @@ type sseLogView struct {
 	MissingStopSeq   bool   `json:"missingStopSeq"`
 	KeysAlphabetical bool   `json:"keysAlphabetical"`
 	SawPing          bool   `json:"sawPing"`
+	// EchoSuspected marks a turn where the model transcribed a forged tool result
+	// into its own answer text (the "user Tool results:" phenomenon). Never a
+	// verdict — the stream closed clean; it feeds a session-level annotation only.
+	EchoSuspected bool `json:"echoSuspected"`
 }
 
 type usageLogView struct {
@@ -304,6 +308,35 @@ func Run(logDir string, args []string) {
 		}
 		fmt.Printf("  → this relay rewrites the Anthropic protocol; its stop_reason and usage are its own\n")
 		fmt.Printf("    assertions, not raw upstream signals — a \"clean_stop:end_turn\" here is unverifiable\n")
+	}
+
+	// Forged tool-result echoes: turns where the model transcribed a fabricated
+	// tool result into its own answer text (the "user Tool results:" phenomenon).
+	// These are NOT disconnects — the stream closed clean and end_turn is correct —
+	// so they never enter the suspected list; they are surfaced here on their own
+	// because a run peppered with them means the relay is flattening the structured
+	// conversation into a plain-text transcript and letting the model write past its
+	// own turn. Listed as the last few examples so the pattern is inspectable.
+	var echoes []logEvent
+	for _, c := range primaryCloses {
+		if c.SSE != nil && c.SSE.EchoSuspected {
+			echoes = append(echoes, c)
+		}
+	}
+	if len(echoes) > 0 {
+		fmt.Printf("\n--- forged tool-result echoes (%d stream(s)) ---\n", len(echoes))
+		fmt.Printf("  the model transcribed a fabricated tool result into its own answer — the relay is\n")
+		fmt.Printf("  flattening the conversation to text and the model wrote past its own turn. These\n")
+		fmt.Printf("  are NOT disconnects: each closed clean on end_turn. The visible symptom is a tool\n")
+		fmt.Printf("  call that silently went nowhere.\n")
+		start := 0
+		if len(echoes) > 10 {
+			start = len(echoes) - 10
+		}
+		for _, c := range echoes[start:] {
+			fmt.Printf("  #%d %s  %s  out=%d chars in %d delta(s)\n",
+				c.ID, c.TS, c.Verdict, c.SSE.TextChars, c.SSE.TextDeltas)
+		}
 	}
 
 	// count_tokens requests: what Claude Code asked the relay for when deciding

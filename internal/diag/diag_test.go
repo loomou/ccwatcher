@@ -656,3 +656,116 @@ func TestSSE_KeysAlphabeticalNeedsTwoKeys(t *testing.T) {
 		t.Errorf("KeysAlphabetical = true, want false (no multi-key object to judge)")
 	}
 }
+
+// The decisive echo case (log lines 37/252): the model writes its own preamble,
+// then a literal "user" role marker, then a fabricated "Tool results:" block. A
+// relay flattened the transcript and never set a role-boundary stop sequence, so
+// the model continued past its own turn. EchoSuspected must fire — and the
+// verdict must stay a clean stop.
+func TestSSE_EchoSuspected_RoleMarkerAndEnvelope(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me run the tests.\\n\\nuser\\nTool results:\\n\\n[Bash] ok  ccwatcher/internal/diag\\n\\nAll four tests pass.\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.EchoSuspected() {
+		t.Fatalf("expected EchoSuspected=true (literal user marker + Tool results: envelope)")
+	}
+	// THE RED LINE: echo detection describes what the model wrote, not how the
+	// stream ended. A forged tool echo still closes clean, so the verdict must be
+	// clean_stop:end_turn — never a disconnect.
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "clean_stop:end_turn" {
+		t.Fatalf("echo detection must not change the verdict; got %q, want clean_stop:end_turn", v)
+	}
+}
+
+// The envelope@0 case (log lines 395/431): the whole answer is a fabricated tool
+// result, starting on the "Tool results:" header with no preamble at all.
+func TestSSE_EchoSuspected_EnvelopeAtStart(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Tool results:\\n\\n[Read] 244\\n245\\tsome source line\\n\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.EchoSuspected() {
+		t.Fatalf("expected EchoSuspected=true (Tool results: header at the very start)")
+	}
+}
+
+// A tool tag paired with a line-numbered echo is the shape of a reproduced Read
+// result even without a "Tool results:" header. The two together fire; see the
+// negative test below for why the tag alone must not.
+func TestSSE_EchoSuspected_ToolTagPlusLineNumbers(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"[Read] report.go\\n118\\tthe client hung up\\n119\\tbefore the server finished\\n\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.EchoSuspected() {
+		t.Fatalf("expected EchoSuspected=true (tool tag corroborated by line-numbered echo)")
+	}
+}
+
+// A genuine tool_use turn is the normal case: it carries the envelope-looking
+// content in real tool_use blocks, and ToolOrder is non-empty, so EchoSuspected
+// must never fire — otherwise it would flag every healthy tool call.
+func TestSSE_EchoSuspected_RealToolCallIsClean(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me read the file.\"}}\n\n",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"name\":\"Read\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"x\\\"}\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.EchoSuspected() {
+		t.Fatalf("expected EchoSuspected=false (a real tool_use turn must never be flagged)")
+	}
+}
+
+// Prose that merely mentions a bracketed tool name, with no line-numbered echo
+// and no envelope header, must NOT fire: the tool tag alone is too weak. This is
+// what keeps echo detection's false-positive rate near zero.
+func TestSSE_EchoSuspected_ToolTagAloneIsClean(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Run the [Bash] step first, then check the output looks right.\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.EchoSuspected() {
+		t.Fatalf("expected EchoSuspected=false (a bracketed tool tag alone is too weak to flag)")
+	}
+}
+
+// An ordinary answer with none of the fingerprints must stay clean.
+func TestSSE_EchoSuspected_PlainAnswerIsClean(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The bug was a missing nil check. I fixed it and the tests pass.\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.EchoSuspected() {
+		t.Fatalf("expected EchoSuspected=false (ordinary answer, no envelope)")
+	}
+}
+
+// The word "user" inside a normal sentence is not a role marker: only a line that
+// is exactly "user"/"assistant" after trimming counts, so ordinary prose that
+// happens to contain the word must not fire.
+func TestSSE_EchoSuspected_WordUserInProseIsClean(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The user asked for pagination, so I added a limit parameter.\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.EchoSuspected() {
+		t.Fatalf("expected EchoSuspected=false (\"user\" as a word, not a role marker line)")
+	}
+}

@@ -395,6 +395,14 @@ func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
 		if stat.SSE.SawPing {
 			sseMap["sawPing"] = true
 		}
+		// echoSuspected: the model transcribed a forged tool result into its own
+		// answer text (the "user Tool results:" phenomenon). This is a session-level
+		// annotation, never a verdict — the stream closed clean and end_turn is
+		// correct. Only the boolean is logged, never the scanned text, so it holds
+		// under MON_BODY=meta.
+		if stat.SSE.EchoSuspected() {
+			sseMap["echoSuspected"] = true
+		}
 		m["sse"] = sseMap
 	}
 	if stat.IsCountTokens {

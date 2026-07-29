@@ -184,6 +184,31 @@ then its `stop_reason` and `usage` are the relay's own assertions, not observati
 of what the upstream sent — which reframes every `clean_stop:end_turn` from that
 relay as unverifiable.
 
+### Forged tool-result echoes
+
+Some relays flatten the structured Messages conversation into a single plain-text
+transcript before handing it to the backend model, and forget to set a stop
+sequence on the role boundaries. The model then writes *past* its own turn: it
+emits a literal `user` role marker, fabricates a `Tool results:` block (`[Bash]` /
+`[Read]` output, line-numbered file echoes), and sometimes swings back into another
+assistant turn — all inside one response. Claude Code receives a plain `end_turn`
+with no runnable tool, so the visible symptom is a tool call that silently went
+nowhere.
+
+ccwatcher flags this per stream as `sse.echoSuspected` in the `.jsonl` event. The
+test is deliberately conservative: the turn made no real tool call **and** the head
+of the answer text carries a harness-envelope fingerprint — a bare `user` /
+`assistant` role marker on its own line, a `Tool results:` header, or a bracketed
+tool tag (`[Read]`/`[Bash]`) paired with a `123\t…` line-numbered echo. Only the
+boolean is logged, never the scanned text, so it holds under `MON_BODY=meta`.
+
+This is **not** a disconnect and is **never** a verdict: the stream closed clean and
+`end_turn` is correct — forging the tool result and ending on `end_turn` are two
+faces of the same event, so it would be wrong to call the stream broken. `--analyze`
+surfaces these under a **forged tool-result echoes** section, separate from the
+suspected-disconnect list, because a run peppered with them means the relay is
+flattening the conversation rather than dropping streams.
+
 ### Body capture and `MON_BODY`
 
 `MON_BODY` controls how much request/response body ends up in the log (default
