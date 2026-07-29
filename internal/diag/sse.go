@@ -73,6 +73,28 @@ type SSEState struct {
 	// and whether the accumulated arguments ended up empty.
 	Tools     map[int]*ToolCall
 	ToolOrder []int
+
+	// Protocol-fidelity fingerprints — session-level tells that the relay unpacks
+	// and re-serializes the Anthropic protocol rather than forwarding it byte for
+	// byte. A re-serializing relay re-signs message ids, drops fields Anthropic
+	// always sends, and emits object keys in Go's map order (alphabetical). These
+	// fire on healthy and broken streams ALIKE, so they must never enter the
+	// verdict or the suspicious list — a signal that triggers 100% of the time
+	// classifies nothing. Their value is one session-level line in --analyze: it
+	// tells the user the relay is rewriting the protocol, which is precisely why
+	// its stop_reason and usage cannot be trusted as raw upstream signals.
+	IDShape        string // message id form: "anthropic" | "uuid" | "other" | ""
+	MissingStopSeq bool   // a message_delta arrived whose delta lacked stop_sequence
+	SawPing        bool   // the stream carried at least one "event: ping"
+
+	// Key-order tracking backs KeysAlphabetical(). keyOrderChecked records that at
+	// least one data object had two or more keys (so order was tellable);
+	// keyOrderViolated is set the moment any such object's keys arrived out of
+	// ascending byte order. Alphabetical order across every object is the
+	// fingerprint of a relay re-serializing via a Go map. A violation flag (not a
+	// "sorted" flag) is used so the zero value of a fresh SSEState reads correctly.
+	keyOrderChecked  bool
+	keyOrderViolated bool
 }
 
 // ToolCall records one tool_use block: its name and the arguments accumulated
@@ -129,6 +151,9 @@ func (s *SSEState) parseLine(line string) {
 		if s.LastType == "message_stop" {
 			s.GotStop = true
 		}
+		if s.LastType == "ping" {
+			s.SawPing = true
+		}
 	case strings.HasPrefix(line, "data:"):
 		d := strings.TrimSpace(line[5:])
 		if d == "" || d == "[DONE]" {
@@ -143,6 +168,7 @@ func (s *SSEState) parseLine(line string) {
 		}
 		s.extractUsage(j)
 		t, _ := j["type"].(string)
+		s.checkFidelity(d, j, t)
 		switch t {
 		case "content_block_start":
 			if cb, ok := j["content_block"].(map[string]any); ok {
@@ -430,6 +456,178 @@ func (s *SSEState) DanglingText() bool {
 	}
 	last := []rune(tail)
 	return strings.ContainsRune(danglingTail, last[len(last)-1])
+}
+
+// checkFidelity records the protocol-fidelity fingerprints from one data event:
+// the raw JSON string (for key order, which json.Unmarshal into a map discards),
+// the parsed object, and its type. None of these become a verdict — they are
+// session-level tells that the relay re-serializes the protocol. Called once per
+// data line, before any of the parsed fields are consumed.
+func (s *SSEState) checkFidelity(raw string, j map[string]any, evType string) {
+	// Key order: a byte-for-byte forwarder preserves Anthropic's key order; a relay
+	// that decodes into a map and re-encodes emits keys in Go's sorted order. We can
+	// only tell on objects with two or more keys, so track whether every such object
+	// we have seen was sorted — one unsorted object is enough to clear the flag.
+	if order, tellable := topLevelKeyOrder(raw); tellable {
+		s.keyOrderChecked = true
+		if !keysAscending(order) {
+			s.keyOrderViolated = true
+		}
+	}
+
+	switch evType {
+	case "message_start":
+		// message id shape: Anthropic ids look like "msg_01AbC..." (a msg_ prefix
+		// over a base62 body); a re-signing relay hands out UUIDs. First id wins;
+		// later events reuse it.
+		if s.IDShape == "" {
+			if m, ok := j["message"].(map[string]any); ok {
+				if id, ok := m["id"].(string); ok && id != "" {
+					s.IDShape = idShape(id)
+				}
+			}
+		}
+	case "message_delta":
+		// A real Anthropic message_delta always carries delta.stop_sequence (null
+		// when unused); a synthesized one omits the key entirely. Absence — not a
+		// null value — is the tell, so probe the key's presence.
+		if d, ok := j["delta"].(map[string]any); ok {
+			if _, present := d["stop_sequence"]; !present {
+				s.MissingStopSeq = true
+			}
+		}
+	}
+}
+
+// KeysAlphabetical reports whether every multi-key data object in the stream
+// arrived with its keys in ascending byte order — the fingerprint of a relay that
+// decoded each event into a map and re-encoded it (Go sorts map keys on encode).
+// False when no object had enough keys to tell, or any object's keys were
+// out of order (which a byte-for-byte forwarder of Anthropic's output would show).
+func (s *SSEState) KeysAlphabetical() bool { return s.keyOrderChecked && !s.keyOrderViolated }
+
+// idShape classifies a message id into "anthropic" (msg_ prefix), "uuid"
+// (8-4-4-4-12 hex), or "other". The relay in view re-signs every id as a UUID,
+// so this cheaply flags that ids are not the upstream's own.
+func idShape(id string) string {
+	if strings.HasPrefix(id, "msg_") {
+		return "anthropic"
+	}
+	if isUUID(id) {
+		return "uuid"
+	}
+	return "other"
+}
+
+// isUUID reports whether s is a canonical 8-4-4-4-12 hex UUID (case-insensitive),
+// with or without a "uuid:"-style prefix stripped by the caller.
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, r := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			if !isHexDigit(r) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isHexDigit(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+}
+
+// topLevelKeyOrder extracts the order of the top-level object keys straight from
+// the raw JSON text, without unmarshaling (which would discard order). It returns
+// the keys as they appear and whether the order is tellable at all (two or more
+// keys in a well-formed object). It is a lightweight scanner, not a full parser:
+// it walks the top level tracking string/escape and nesting depth, collecting the
+// key of each depth-1 "key": pair. Malformed input yields tellable=false, so a
+// parse it can't follow simply opts out rather than misreporting.
+func topLevelKeyOrder(raw string) (keys []string, tellable bool) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < 2 || raw[0] != '{' {
+		return nil, false
+	}
+	depth := 0
+	inStr := false
+	esc := false
+	var cur strings.Builder
+	curValid := false
+	expectKey := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inStr {
+			if esc {
+				esc = false
+				cur.WriteByte(c)
+				continue
+			}
+			switch c {
+			case '\\':
+				esc = true
+			case '"':
+				inStr = false
+			default:
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+			if depth == 1 && expectKey {
+				cur.Reset()
+				curValid = true
+			}
+		case '{', '[':
+			depth++
+			if c == '{' && depth == 1 {
+				expectKey = true
+			}
+		case '}', ']':
+			depth--
+		case ':':
+			if depth == 1 && curValid {
+				keys = append(keys, cur.String())
+				curValid = false
+				expectKey = false
+			}
+		case ',':
+			if depth == 1 {
+				expectKey = true
+			}
+		}
+	}
+	return keys, len(keys) >= 2
+}
+
+// keysAscending reports whether keys are in non-descending byte order — the shape
+// Go's json.Marshal produces from a map. Equal adjacent keys can't occur in valid
+// JSON objects, so non-descending and strictly-ascending coincide here.
+func keysAscending(keys []string) bool {
+	for i := 1; i < len(keys); i++ {
+		if keys[i-1] > keys[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// RelayRewrites reports whether any protocol-fidelity fingerprint fired — i.e. the
+// stream shows a sign of the relay re-serializing rather than forwarding Anthropic's
+// bytes. Used by the report layer to decide whether to emit the session-level
+// fidelity note. Never a verdict: it says nothing about whether this stream
+// disconnected, only that the relay's stop_reason and usage are its own assertions.
+func (s *SSEState) RelayRewrites() bool {
+	return s.KeysAlphabetical() || s.IDShape == "uuid" || s.MissingStopSeq || s.UsageMismatch()
 }
 
 // TokenSummary returns a compact, human-readable token-usage string for the log

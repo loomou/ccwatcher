@@ -576,3 +576,83 @@ func TestSSE_TextTailCapped(t *testing.T) {
 		t.Errorf("TextChars = %d, want 500 (full count, not just the tail)", s.TextChars)
 	}
 }
+
+// A relay that decodes each event into a map and re-encodes it emits the object
+// keys in Go's sorted order, re-signs the message id as a UUID, and drops
+// stop_sequence from message_delta. Each fingerprint must be captured off the
+// wire; none of them may become a verdict.
+func TestSSE_FidelityFingerprints(t *testing.T) {
+	s := feedChunks(
+		// Keys already in alphabetical order, id a UUID, no msg_ prefix.
+		"event: message_start\ndata: {\"message\":{\"id\":\"3f2504e0-4f89-41d3-9a0c-0305e82c3301\",\"role\":\"assistant\",\"type\":\"message\"},\"type\":\"message_start\"}\n\n",
+		// A real answer, so the stream classifies as a clean stop and the red-line
+		// check below tests that the fingerprints alone don't turn it into a disconnect.
+		"event: content_block_delta\ndata: {\"delta\":{\"text\":\"All done.\",\"type\":\"text_delta\"},\"index\":0,\"type\":\"content_block_delta\"}\n\n",
+		// message_delta whose delta lacks stop_sequence entirely.
+		"event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.IDShape != "uuid" {
+		t.Errorf("IDShape = %q, want uuid", s.IDShape)
+	}
+	if !s.MissingStopSeq {
+		t.Errorf("MissingStopSeq = false, want true (delta lacked stop_sequence)")
+	}
+	if !s.KeysAlphabetical() {
+		t.Errorf("KeysAlphabetical = false, want true (every object's keys were sorted)")
+	}
+	if s.SawPing {
+		t.Errorf("SawPing = true, want false (no ping event)")
+	}
+	if !s.RelayRewrites() {
+		t.Errorf("RelayRewrites = false, want true (multiple fingerprints fired)")
+	}
+	// THE RED LINE: fidelity fingerprints describe the relay, not this stream's
+	// outcome, so a clean stream with every fingerprint set must still classify as
+	// a clean stop — never as a disconnect.
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "clean_stop:end_turn" {
+		t.Fatalf("fidelity fingerprints must not change the verdict; got %q, want clean_stop:end_turn", v)
+	}
+}
+
+// A byte-for-byte forwarder preserves Anthropic's key order and msg_ ids, so an
+// out-of-order object clears KeysAlphabetical and a msg_ id reads as "anthropic".
+// This is what keeps the fidelity note from firing on an honest relay.
+func TestSSE_FidelityHonestRelay(t *testing.T) {
+	s := feedChunks(
+		// "type" before "message" — not alphabetical; id in Anthropic's msg_ form.
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_01AbCdEf\",\"type\":\"message\"}}\n\n",
+		// A real delta carries stop_sequence (null when unused).
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n",
+		"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.IDShape != "anthropic" {
+		t.Errorf("IDShape = %q, want anthropic", s.IDShape)
+	}
+	if s.MissingStopSeq {
+		t.Errorf("MissingStopSeq = true, want false (delta carried stop_sequence)")
+	}
+	if s.KeysAlphabetical() {
+		t.Errorf("KeysAlphabetical = true, want false (a top-level object was out of order)")
+	}
+	if !s.SawPing {
+		t.Errorf("SawPing = false, want true (a ping event arrived)")
+	}
+	if s.RelayRewrites() {
+		t.Errorf("RelayRewrites = true, want false (no fingerprint fired)")
+	}
+}
+
+// KeysAlphabetical needs at least one object with two or more keys to tell order
+// at all. A stream of single-key objects leaves it false rather than falsely
+// asserting the relay re-serialized.
+func TestSSE_KeysAlphabeticalNeedsTwoKeys(t *testing.T) {
+	s := feedChunks(
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.KeysAlphabetical() {
+		t.Errorf("KeysAlphabetical = true, want false (no multi-key object to judge)")
+	}
+}

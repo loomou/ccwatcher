@@ -377,6 +377,24 @@ func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
 				}
 			}
 		}
+		// Protocol-fidelity fingerprints: session-level tells that the relay unpacks
+		// and re-serializes the Anthropic protocol rather than forwarding it. These
+		// are NOT verdict input — they fire on healthy and broken streams alike — but
+		// they let --analyze report that the relay's stop_reason and usage are its own
+		// assertions, not the upstream's. Only non-default values are emitted, to keep
+		// the record quiet when a stream looks like a faithful forward.
+		if stat.SSE.IDShape != "" {
+			sseMap["idShape"] = stat.SSE.IDShape
+		}
+		if stat.SSE.MissingStopSeq {
+			sseMap["missingStopSeq"] = true
+		}
+		if stat.SSE.KeysAlphabetical() {
+			sseMap["keysAlphabetical"] = true
+		}
+		if stat.SSE.SawPing {
+			sseMap["sawPing"] = true
+		}
 		m["sse"] = sseMap
 	}
 	if stat.IsCountTokens {
