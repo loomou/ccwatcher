@@ -104,6 +104,7 @@ Each connection gets a **verdict** describing how the stream ended:
 | --- | --- |
 | `clean_stop:<reason>` | ended with `message_stop` (`end_turn`, `tool_use`, ...) |
 | `stop_no_answer` | clean `end_turn` but only thinking — no answer text or tool call, a likely forged completion |
+| `forged_stop:dangling_text` | clean `end_turn` but the answer text stops on a dangling marker (a colon, comma) with no tool call — an upstream truncation reforged into a clean stop |
 | `tool_args_incomplete` | a tool call's non-empty arguments failed to parse as JSON — the tool stream was split or truncated |
 | `tool_use_no_tool` | `stop_reason=tool_use` but no tool block at all — self-contradictory, so very likely forged |
 | `tool_args_empty` | a named tool arrived with empty arguments — its argument stream was probably dropped |
@@ -131,11 +132,17 @@ limiting, 401/403 at auth.
 
 For each `/v1/messages` stream, ccwatcher reads the token counts straight off the
 wire — `message_start` carries the input and cache counts, `message_delta` carries
-the running output count. They appear in three places:
+the running output count. The two sources are kept **separate**, never merged: a
+relay that rewrites the protocol can report different figures in each, so folding
+them into one field would make the same number mean different things depending on
+how far the stream got. They appear in three places:
 
 - the human-readable `.log` line, e.g. `token[输入1200 输出48 缓存读3000]`;
-- the `.jsonl` event, under `sse.usage` (`inputTokens`, `outputTokens`,
-  `cacheReadTokens`, `cacheCreateTokens`);
+- the `.jsonl` event, under `sse`: `usageSource` names which event the prompt-side
+  counts came from (`message_start` or `message_delta`), and `usageStart` /
+  `usageFinal` hold each source's counts separately (`inputTokens`, `outputTokens`,
+  `cacheReadTokens`, `cacheCreateTokens`). When the two disagree, `usageMismatch:
+  true` is set — the fingerprint of a relay rewriting usage;
 - the `--analyze` report, summed across the day into a **token usage** section.
 
 Counts come from the relay's own SSE response, so a truncated stream reports the

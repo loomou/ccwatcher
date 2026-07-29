@@ -23,15 +23,28 @@ type SSEState struct {
 	ErrorMsg   string
 	buf        strings.Builder
 
-	// Token usage, read straight off the wire. message_start carries the input
-	// counts (and an initial output count); message_delta carries the running
-	// output count, whose last value is the final total. We keep the max output
-	// seen so a late-truncated stream still reports the most it acknowledged.
-	InputTokens       int
-	OutputTokens      int
-	CacheReadTokens   int
-	CacheCreateTokens int
-	GotUsage          bool
+	// Token usage, read straight off the wire and kept SEPARATE per source event.
+	// message_start carries the input/cache counts the upstream reported when the
+	// turn began; message_delta carries its own usage alongside the running output
+	// count. A relay that rewrites the protocol can report wildly different numbers
+	// in the two places, so merging them into one set of fields would make the
+	// same field mean different things depending on how far the stream got: a
+	// stream that died early would report message_start's numbers while a complete
+	// one reported message_delta's. Comparing across records then produces false
+	// correlations, so keep both and let the reader choose.
+	StartInputTokens       int
+	StartOutputTokens      int
+	StartCacheReadTokens   int
+	StartCacheCreateTokens int
+	GotStartUsage          bool
+
+	// From message_delta (the last one seen). Output is kept as the max seen so a
+	// late-truncated stream still reports the most the relay acknowledged.
+	FinalInputTokens       int
+	FinalOutputTokens      int
+	FinalCacheReadTokens   int
+	FinalCacheCreateTokens int
+	GotFinalUsage          bool
 
 	// Content-block presence, tracked to tell a real answer from an empty one. A
 	// relay that mis-reads the upstream stream can forge a clean message_stop after
@@ -41,6 +54,18 @@ type SSEState struct {
 	// with tool calls to decide whether the turn actually delivered anything.
 	GotText     bool
 	GotThinking bool
+
+	// Stream text statistics, accumulated across all text/thinking deltas. These
+	// quantify what the turn actually produced — how much answer text, how many
+	// deltas it arrived in, how much hidden reasoning — so a log record shows the
+	// shape of the response, not just that it ended. TextChars/ThinkChars count
+	// runes (not bytes) so multibyte answers read sensibly. TextTail keeps the last
+	// stretch of answer text: a stream truncated mid-thought ends on a dangling
+	// marker (a colon, comma, "here's the"), the fingerprint Task 2 keys on.
+	TextChars   int
+	TextDeltas  int
+	ThinkChars  int
+	textTailBuf []rune
 
 	// tool_use tracking: a content_block_start with type "tool_use" names the
 	// tool; its arguments stream in as input_json_delta chunks on the same index.
@@ -140,8 +165,11 @@ func (s *SSEState) parseLine(line string) {
 					s.ToolOrder = append(s.ToolOrder, idx)
 				case "text":
 					// A text block may carry its opening text inline at start.
-					if txt, _ := cb["text"].(string); strings.TrimSpace(txt) != "" {
-						s.GotText = true
+					if txt, _ := cb["text"].(string); txt != "" {
+						if strings.TrimSpace(txt) != "" {
+							s.GotText = true
+						}
+						s.addText(txt)
 					}
 				case "thinking", "redacted_thinking":
 					s.GotThinking = true
@@ -159,10 +187,18 @@ func (s *SSEState) parseLine(line string) {
 					}
 				case "text_delta":
 					// Real answer text. Non-whitespace means the turn delivered content.
-					if txt, _ := d["text"].(string); strings.TrimSpace(txt) != "" {
-						s.GotText = true
+					if txt, _ := d["text"].(string); txt != "" {
+						if strings.TrimSpace(txt) != "" {
+							s.GotText = true
+						}
+						s.addText(txt)
 					}
-				case "thinking_delta", "signature_delta":
+				case "thinking_delta":
+					s.GotThinking = true
+					if txt, _ := d["thinking"].(string); txt != "" {
+						s.ThinkChars += len([]rune(txt))
+					}
+				case "signature_delta":
 					s.GotThinking = true
 				}
 			}
@@ -202,35 +238,83 @@ func extractStopReason(j map[string]any) string {
 	return ""
 }
 
-// extractUsage reads token counts off a stream event. Anthropic puts them in two
-// places: message_start carries them under "message.usage" (input, cache, and an
-// initial output count), while each message_delta carries a top-level "usage" with
-// the running output_tokens. We take input/cache counts as they first appear and
-// keep the largest output_tokens seen, so the final total survives even if the
-// stream is truncated after the last delta.
+// extractUsage reads token counts off a stream event, keeping the two sources
+// apart. Anthropic puts usage in two places: message_start carries it nested
+// under "message.usage", while each message_delta carries a top-level "usage".
+// Where the object was found is what identifies the source, so we route on that
+// rather than on the event type string.
+//
+// The two must not be merged. A relay that rewrites the protocol can report very
+// different numbers in each place; folding them into one field would make that
+// field mean "message_start's count" for a stream that died early and
+// "message_delta's count" for one that completed, which silently breaks any
+// comparison across records.
 func (s *SSEState) extractUsage(j map[string]any) {
-	u, ok := j["usage"].(map[string]any)
-	if !ok {
-		if m, ok := j["message"].(map[string]any); ok {
-			u, _ = m["usage"].(map[string]any)
+	if u, ok := j["usage"].(map[string]any); ok {
+		s.GotFinalUsage = true
+		if v := toInt(u["input_tokens"]); v > 0 {
+			s.FinalInputTokens = v
 		}
-	}
-	if u == nil {
+		if v := toInt(u["cache_read_input_tokens"]); v > 0 {
+			s.FinalCacheReadTokens = v
+		}
+		if v := toInt(u["cache_creation_input_tokens"]); v > 0 {
+			s.FinalCacheCreateTokens = v
+		}
+		// output_tokens is cumulative across deltas; keep the largest so a stream
+		// truncated after the last delta still reports the most it acknowledged.
+		if v := toInt(u["output_tokens"]); v > s.FinalOutputTokens {
+			s.FinalOutputTokens = v
+		}
 		return
 	}
-	s.GotUsage = true
+	m, ok := j["message"].(map[string]any)
+	if !ok {
+		return
+	}
+	u, ok := m["usage"].(map[string]any)
+	if !ok {
+		return
+	}
+	s.GotStartUsage = true
 	if v := toInt(u["input_tokens"]); v > 0 {
-		s.InputTokens = v
+		s.StartInputTokens = v
 	}
 	if v := toInt(u["cache_read_input_tokens"]); v > 0 {
-		s.CacheReadTokens = v
+		s.StartCacheReadTokens = v
 	}
 	if v := toInt(u["cache_creation_input_tokens"]); v > 0 {
-		s.CacheCreateTokens = v
+		s.StartCacheCreateTokens = v
 	}
-	if v := toInt(u["output_tokens"]); v > s.OutputTokens {
-		s.OutputTokens = v
+	if v := toInt(u["output_tokens"]); v > s.StartOutputTokens {
+		s.StartOutputTokens = v
 	}
+}
+
+// GotUsage reports whether the stream carried any usage payload at all, from
+// either source.
+func (s *SSEState) GotUsage() bool { return s.GotStartUsage || s.GotFinalUsage }
+
+// UsageMismatch reports whether the two usage sources disagree on the input and
+// cache counts. Both must be present for the comparison to mean anything. A
+// transparent relay reports the same prompt-side numbers in both places, so a
+// mismatch means the relay is rewriting usage — which makes every number it
+// reports, including stop_reason, an assertion rather than an observation.
+func (s *SSEState) UsageMismatch() bool {
+	if !s.GotStartUsage || !s.GotFinalUsage {
+		return false
+	}
+	return usageFieldDiffers(s.StartInputTokens, s.FinalInputTokens) ||
+		usageFieldDiffers(s.StartCacheReadTokens, s.FinalCacheReadTokens) ||
+		usageFieldDiffers(s.StartCacheCreateTokens, s.FinalCacheCreateTokens)
+}
+
+// usageFieldDiffers reports a genuine disagreement: both sources carried the
+// field (non-zero) and the numbers differ. A source that simply omits a field —
+// as message_delta routinely does, carrying only output_tokens — leaves it zero
+// and is not restating a different value, so that is not a mismatch.
+func usageFieldDiffers(start, final int) bool {
+	return start > 0 && final > 0 && start != final
 }
 
 // ParseCountTokens pulls input_tokens out of a POST /v1/messages/count_tokens
@@ -261,25 +345,118 @@ func toInt(v any) int {
 	return 0
 }
 
+// UsageSource names the event the prompt-side counts came from, so a reader never
+// has to guess which one a number belongs to: "message_start", "message_delta",
+// or "" when the stream carried no usage. message_start wins when both are present
+// because that is what the upstream reported as the turn began — and, crucially,
+// it is the one source an early-truncated stream can also supply, which keeps the
+// field comparable across successful and failed records.
+func (s *SSEState) UsageSource() string {
+	switch {
+	case s.GotStartUsage:
+		return "message_start"
+	case s.GotFinalUsage:
+		return "message_delta"
+	}
+	return ""
+}
+
+// PromptTokens returns the prompt-side counts from whichever source UsageSource
+// names. Never mix these with counts from the other source.
+func (s *SSEState) PromptTokens() (in, cacheRead, cacheCreate int) {
+	if s.GotStartUsage {
+		return s.StartInputTokens, s.StartCacheReadTokens, s.StartCacheCreateTokens
+	}
+	return s.FinalInputTokens, s.FinalCacheReadTokens, s.FinalCacheCreateTokens
+}
+
+// OutputTokens returns the highest output count either source acknowledged. Output
+// only grows as the turn streams, so the max is the best estimate of what was
+// produced — including when the stream was cut after its last message_delta.
+func (s *SSEState) OutputTokens() int {
+	if s.FinalOutputTokens > s.StartOutputTokens {
+		return s.FinalOutputTokens
+	}
+	return s.StartOutputTokens
+}
+
+// textTailMax caps how many trailing runes of answer text TextTail keeps. Big
+// enough to show the last sentence and its ending punctuation, small enough to
+// stay a log field rather than a body dump.
+const textTailMax = 160
+
+// addText accumulates one chunk of answer text into the running statistics: the
+// rune count, the delta tally, and the rolling tail. It keeps only the last
+// textTailMax runes of tail so the buffer never grows with the response.
+func (s *SSEState) addText(txt string) {
+	r := []rune(txt)
+	s.TextChars += len(r)
+	s.TextDeltas++
+	s.textTailBuf = append(s.textTailBuf, r...)
+	if len(s.textTailBuf) > textTailMax {
+		s.textTailBuf = s.textTailBuf[len(s.textTailBuf)-textTailMax:]
+	}
+}
+
+// TextTail returns the last stretch of answer text the stream carried, up to
+// textTailMax runes. A stream truncated mid-thought ends on a dangling marker (a
+// colon, a comma, "here's the"), so the tail is what dangling-text detection
+// inspects. Empty when the turn produced no text.
+func (s *SSEState) TextTail() string { return string(s.textTailBuf) }
+
+// danglingTail lists the trailing characters that mark answer text cut off
+// mid-thought: a clause was opened and never closed. A colon promises a list or
+// quote that never came; a comma, dash, or CJK enumeration mark leaves a
+// sentence hanging. A completed answer ends on terminal punctuation (. ! ? 。！？),
+// a closing bracket or quote, or code — none of which appear here. This set is
+// deliberately narrow to keep false positives at zero: ordinary prose almost
+// never ends a whole turn on one of these.
+const danglingTail = ":：,，、-—([{（【「『"
+
+// DanglingText reports whether the stream's answer text ends on a dangling
+// marker with no tool call to justify the pause. This is the fingerprint of a
+// relay forging end_turn over an upstream stream that was actually truncated
+// mid-sentence: the text stops on a colon or comma — a place no finished answer
+// would end — yet the stream claims it completed. Tool calls are excluded
+// because a model legitimately ends a text preamble to call a tool, and that
+// text may trail off naturally.
+func (s *SSEState) DanglingText() bool {
+	if !s.GotText || len(s.ToolOrder) > 0 {
+		return false
+	}
+	tail := strings.TrimRight(s.TextTail(), " \t\r\n")
+	if tail == "" {
+		return false
+	}
+	last := []rune(tail)
+	return strings.ContainsRune(danglingTail, last[len(last)-1])
+}
+
 // TokenSummary returns a compact, human-readable token-usage string for the log
 // line, e.g. "输入1200 输出48 缓存读3000". Only non-zero counts are shown. Empty
-// string means the stream carried no usage (no token counts to report).
+// string means the stream carried no usage (no token counts to report). When the
+// two sources disagree the line says so, because then no single number is the
+// truth — the relay is reporting different figures in different events.
 func (s *SSEState) TokenSummary() string {
-	if !s.GotUsage {
+	if !s.GotUsage() {
 		return ""
 	}
-	parts := make([]string, 0, 4)
-	if s.InputTokens > 0 {
-		parts = append(parts, fmt.Sprintf("输入%d", s.InputTokens))
+	in, cacheRead, cacheCreate := s.PromptTokens()
+	parts := make([]string, 0, 5)
+	if in > 0 {
+		parts = append(parts, fmt.Sprintf("输入%d", in))
 	}
-	if s.OutputTokens > 0 {
-		parts = append(parts, fmt.Sprintf("输出%d", s.OutputTokens))
+	if out := s.OutputTokens(); out > 0 {
+		parts = append(parts, fmt.Sprintf("输出%d", out))
 	}
-	if s.CacheReadTokens > 0 {
-		parts = append(parts, fmt.Sprintf("缓存读%d", s.CacheReadTokens))
+	if cacheRead > 0 {
+		parts = append(parts, fmt.Sprintf("缓存读%d", cacheRead))
 	}
-	if s.CacheCreateTokens > 0 {
-		parts = append(parts, fmt.Sprintf("缓存写%d", s.CacheCreateTokens))
+	if cacheCreate > 0 {
+		parts = append(parts, fmt.Sprintf("缓存写%d", cacheCreate))
+	}
+	if s.UsageMismatch() {
+		parts = append(parts, "⚠两处计数不一致")
 	}
 	return strings.Join(parts, " ")
 }

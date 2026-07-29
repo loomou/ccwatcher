@@ -119,6 +119,15 @@ func (c *ConnStat) Classify() string {
 			if c.SSE.StopReason == "end_turn" && !c.SSE.HasAnswer() {
 				return "stop_no_answer"
 			}
+			// end_turn but the answer text stops on a dangling marker (a colon,
+			// a comma, "here's the") with no tool call to follow — a sentence cut
+			// mid-thought that end_turn then declared complete. A real end_turn
+			// lands on terminal punctuation or hands off to a tool; a dangling one
+			// is the fingerprint of an upstream truncation the relay reforged into
+			// a clean stop. The report reports 2/272 hit here, 0 false positives.
+			if c.SSE.StopReason == "end_turn" && len(c.SSE.ToolOrder) == 0 && c.SSE.DanglingText() {
+				return "forged_stop:dangling_text"
+			}
 			return "clean_stop:" + c.SSE.StopReason
 		}
 		// The end event arrived but no stop_reason ever did. A real Anthropic stream
@@ -157,6 +166,8 @@ func VerdictZH(verdict string) (icon, label, cause string) {
 		return "✔", "正常", "回答完整收尾（stop_reason=" + reason + "）"
 	case verdict == "stop_no_answer":
 		return "⚠", "疑似断流·假收尾", "流带了结束事件(end_turn)却只有思考、没有正文也没有工具调用——中转可能把上游截断的流伪造成了正常收尾"
+	case verdict == "forged_stop:dangling_text":
+		return "⚠", "疑似断流·截断被伪造成收尾", "回答正文停在了一个悬空标记上（冒号、逗号等），后面既没有内容也没有工具调用，end_turn 却说结束了——像是上游截断被中转伪造成了正常收尾"
 	case verdict == "tool_args_incomplete":
 		return "⚠", "疑似断流·工具参数残缺", "工具调用带了非空参数但 JSON 解析失败——中转可能把工具参数流拆断或截断了"
 	case verdict == "tool_use_no_tool":

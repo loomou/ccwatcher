@@ -97,6 +97,7 @@ ccwatcher-2026-07-28.2.jsonl
 | `clean_stop:<reason>` | 以 `message_stop` 正常结束（`end_turn`、`tool_use` 等） |
 | `truncated_no_stop` | 流体结束但没有 `message_stop`——即静默断流 |
 | `stop_no_answer` | 带了正常的 `end_turn` 结束事件，却只有思考、没有正文也没有工具调用——疑似中转把上游截断的流伪造成了正常收尾 |
+| `forged_stop:dangling_text` | 带了正常的 `end_turn`，但回答正文停在了悬空标记上（冒号、逗号等），后面既没有内容也没有工具调用——像是上游截断被中转伪造成了正常收尾 |
 | `tool_args_incomplete` | 工具调用带了非空参数但 JSON 解析失败——中转可能把工具参数流拆断或截断了 |
 | `tool_use_no_tool` | `stop_reason=tool_use` 却没有任何工具块——自相矛盾，收尾很可能是伪造的 |
 | `tool_args_empty` | 工具有名字但参数为空——参数流可能被丢掉了（少数无参工具本就为空） |
@@ -122,11 +123,15 @@ relay/网关，429 指向限流，401/403 指向鉴权。
 
 对于流式的 `/v1/messages` 响应，ccwatcher 直接从 SSE 线格式里读出 token 计数：`message_start`
 事件带 `input_tokens` 和缓存计数（`cache_read_input_tokens`、`cache_creation_input_tokens`），
-`message_delta` 事件带累计的 `output_tokens`。这些数值会记录在两处：
+`message_delta` 事件带累计的 `output_tokens`。两处的计数**分开保存、绝不合并**：会改写协议的中转
+可能在两处报出截然不同的数字，把它们折叠成一个字段会让同一字段的含义随流走到多远而改变，从而在跨记录
+比较时产生虚假关联。这些数值会记录在两处：
 
 - 人类可读日志行的结尾，如 `token[输入1200 输出48 缓存读3000]`；
-- JSONL 事件里 `sse.usage` 对象的 `inputTokens`、`outputTokens`、`cacheReadTokens`、
-  `cacheCreateTokens` 字段。
+- JSONL 事件里的 `sse.usageStart` 与 `sse.usageFinal` 两个对象（各含 `inputTokens`、
+  `outputTokens`、`cacheReadTokens`、`cacheCreateTokens`），外加 `sse.usageSource` 标明
+  提示侧计数取自哪个事件。两处的提示侧计数不一致时，`sse.usageMismatch` 置为 `true`——这是中转
+  正在改写用量的指纹，意味着它报出的每个数字（包括 `stop_reason`）都是断言而非观测。
 
 `--analyze` 会把当天到主机的所有流的 token 汇总，单列一段展示输入、输出、缓存和总量。若某个流在首个
 usage 到达前就被截断，它不计入用量统计。

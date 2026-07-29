@@ -155,29 +155,57 @@ func TestClassify_MaxTokensIsClean(t *testing.T) {
 	}
 }
 
-// Token usage is read straight off the wire: message_start carries the input and
-// cache counts (under message.usage), message_delta carries the running output
-// count (top-level usage). Both must land in the right fields.
+// Token usage is read straight off the wire and kept separate per source:
+// message_start carries the prompt-side counts (under message.usage),
+// message_delta carries the running output count (top-level usage). The two must
+// not be merged — a relay can report different figures in each — so each lands in
+// its own field and the prompt-side accessor reports message_start's numbers.
 func TestSSE_TokenUsage(t *testing.T) {
 	s := feedChunks(
 		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1200,\"cache_read_input_tokens\":3000,\"cache_creation_input_tokens\":500,\"output_tokens\":1}}}\n\n",
 		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":48}}\n\n",
 		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
 	)
-	if !s.GotUsage {
+	if !s.GotUsage() {
 		t.Fatalf("expected GotUsage=true")
 	}
-	if s.InputTokens != 1200 {
-		t.Errorf("InputTokens = %d, want 1200", s.InputTokens)
+	if s.UsageSource() != "message_start" {
+		t.Errorf("UsageSource = %q, want message_start", s.UsageSource())
 	}
-	if s.OutputTokens != 48 {
-		t.Errorf("OutputTokens = %d, want 48 (final delta value)", s.OutputTokens)
+	in, cacheRead, cacheCreate := s.PromptTokens()
+	if in != 1200 {
+		t.Errorf("prompt input = %d, want 1200 (from message_start)", in)
 	}
-	if s.CacheReadTokens != 3000 {
-		t.Errorf("CacheReadTokens = %d, want 3000", s.CacheReadTokens)
+	if cacheRead != 3000 {
+		t.Errorf("prompt cacheRead = %d, want 3000", cacheRead)
 	}
-	if s.CacheCreateTokens != 500 {
-		t.Errorf("CacheCreateTokens = %d, want 500", s.CacheCreateTokens)
+	if cacheCreate != 500 {
+		t.Errorf("prompt cacheCreate = %d, want 500", cacheCreate)
+	}
+	if s.OutputTokens() != 48 {
+		t.Errorf("OutputTokens = %d, want 48 (max across sources)", s.OutputTokens())
+	}
+	if s.UsageMismatch() {
+		t.Errorf("UsageMismatch = true, want false (message_delta carried no prompt counts to disagree)")
+	}
+}
+
+// When the two usage sources report different prompt-side counts, UsageMismatch
+// must fire — this is the fingerprint of a relay rewriting the usage numbers, and
+// keeping the sources separate is what makes it detectable at all.
+func TestSSE_UsageMismatch(t *testing.T) {
+	s := feedChunks(
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":126968,\"output_tokens\":1}}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":17441,\"output_tokens\":48}}\n\n",
+	)
+	if !s.UsageMismatch() {
+		t.Fatalf("expected UsageMismatch=true when the two sources disagree on cache_read")
+	}
+	// The prompt-side accessor must report message_start's number, the one an
+	// early-truncated stream could also supply, so records stay comparable.
+	_, cacheRead, _ := s.PromptTokens()
+	if cacheRead != 126968 {
+		t.Errorf("prompt cacheRead = %d, want 126968 (message_start's value)", cacheRead)
 	}
 }
 
@@ -189,8 +217,30 @@ func TestSSE_TokenUsageTruncatedKeepsMax(t *testing.T) {
 		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":40}}\n\n",
 		"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":90}}\n\n",
 	)
-	if s.OutputTokens != 90 {
-		t.Errorf("OutputTokens = %d, want 90 (max seen before truncation)", s.OutputTokens)
+	if s.OutputTokens() != 90 {
+		t.Errorf("OutputTokens = %d, want 90 (max seen before truncation)", s.OutputTokens())
+	}
+}
+
+// A stream truncated so early only message_start arrived must report its counts
+// from message_start — the source that survives an early cut — so a failed record
+// is still comparable with the message_start numbers of successful ones.
+func TestSSE_UsageStartOnlySurvivesTruncation(t *testing.T) {
+	s := feedChunks(
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":0,\"cache_read_input_tokens\":102889,\"output_tokens\":1}}}\n\n",
+	)
+	if !s.GotUsage() {
+		t.Fatalf("expected GotUsage=true")
+	}
+	if s.UsageSource() != "message_start" {
+		t.Errorf("UsageSource = %q, want message_start", s.UsageSource())
+	}
+	_, cacheRead, _ := s.PromptTokens()
+	if cacheRead != 102889 {
+		t.Errorf("prompt cacheRead = %d, want 102889", cacheRead)
+	}
+	if s.UsageMismatch() {
+		t.Errorf("UsageMismatch = true, want false (only one source present)")
 	}
 }
 
@@ -198,10 +248,13 @@ func TestSSE_TokenUsageTruncatedKeepsMax(t *testing.T) {
 // omits the token fields rather than reporting spurious zeros.
 func TestSSE_NoUsage(t *testing.T) {
 	s := feedChunks(
-		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
 	)
-	if s.GotUsage {
+	if s.GotUsage() {
 		t.Fatalf("expected GotUsage=false when no usage payload appears")
+	}
+	if s.UsageSource() != "" {
+		t.Errorf("UsageSource = %q, want empty", s.UsageSource())
 	}
 }
 
@@ -400,6 +453,7 @@ func TestClassify_NonStreamIncomplete(t *testing.T) {
 func TestVerdictZH_AllVerdictsExplained(t *testing.T) {
 	codes := []string{
 		"clean_stop:end_turn", "clean_stop:max_tokens", "stop_no_answer",
+		"forged_stop:dangling_text",
 		"tool_args_incomplete", "tool_use_no_tool", "tool_args_empty",
 		"stop_no_reason", "non_stream_ok", "non_stream_incomplete",
 		"count_tokens_ok", "count_tokens_incomplete", "truncated_no_stop",
@@ -416,5 +470,109 @@ func TestVerdictZH_AllVerdictsExplained(t *testing.T) {
 		if label == code {
 			t.Errorf("VerdictZH(%q) fell through to the default branch (label is the raw code)", code)
 		}
+	}
+}
+
+// forged_stop:dangling_text: end_turn over text that stops on a dangling marker
+// (here a colon) with no tool call to follow. A finished answer lands on terminal
+// punctuation or hands off to a tool; a colon is where an upstream truncation was
+// reforged into a clean stop.
+func TestClassify_ForgedStopDanglingText(t *testing.T) {
+	s := feedChunks(
+		"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Here are the steps:\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.DanglingText() {
+		t.Fatalf("expected DanglingText=true (text ends on a colon)")
+	}
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "forged_stop:dangling_text" {
+		t.Fatalf("expected forged_stop:dangling_text, got %q", v)
+	}
+}
+
+// A complete answer ending on terminal punctuation must NOT be flagged: this is
+// what keeps dangling-text detection at zero false positives.
+func TestClassify_CompleteTextNotDangling(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"All done.\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.DanglingText() {
+		t.Fatalf("expected DanglingText=false (text ends on a period)")
+	}
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "clean_stop:end_turn" {
+		t.Fatalf("expected clean_stop:end_turn, got %q", v)
+	}
+}
+
+// Text that trails off on a dangling marker but hands off to a tool is a normal
+// preamble ("Let me check:" → tool call), so it must NOT be flagged. The tool
+// call is the deliverable and justifies the pause.
+func TestClassify_DanglingTextWithToolIsClean(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me check:\"}}\n\n",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"name\":\"Bash\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if s.DanglingText() {
+		t.Fatalf("expected DanglingText=false (a tool call followed the text)")
+	}
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "clean_stop:tool_use" {
+		t.Fatalf("expected clean_stop:tool_use, got %q", v)
+	}
+}
+
+// Stream text statistics count runes across all text deltas, tally the deltas,
+// count thinking separately, and keep the trailing stretch of answer text. These
+// quantify the shape of the response for the log record.
+func TestSSE_TextStats(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"mulling\"}}\n\n",
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"world\"}}\n\n",
+	)
+	if s.TextChars != 11 {
+		t.Errorf("TextChars = %d, want 11 (\"Hello world\")", s.TextChars)
+	}
+	if s.TextDeltas != 2 {
+		t.Errorf("TextDeltas = %d, want 2", s.TextDeltas)
+	}
+	if s.ThinkChars != 7 {
+		t.Errorf("ThinkChars = %d, want 7 (\"mulling\")", s.ThinkChars)
+	}
+	if s.TextTail() != "Hello world" {
+		t.Errorf("TextTail = %q, want %q", s.TextTail(), "Hello world")
+	}
+}
+
+// The tail keeps only the last textTailMax runes, counting runes not bytes, so a
+// long multibyte answer never bloats the log field.
+func TestSSE_TextTailCapped(t *testing.T) {
+	long := ""
+	for i := 0; i < 500; i++ {
+		long += "字"
+	}
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\""+long+"\"}}\n\n",
+	)
+	if got := len([]rune(s.TextTail())); got != textTailMax {
+		t.Errorf("TextTail rune length = %d, want %d (capped)", got, textTailMax)
+	}
+	if s.TextChars != 500 {
+		t.Errorf("TextChars = %d, want 500 (full count, not just the tail)", s.TextChars)
 	}
 }

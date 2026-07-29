@@ -297,7 +297,8 @@ func TestEndToEnd_CapturesRequestBody(t *testing.T) {
 	}
 	var reqSample string
 	var bytesUp float64
-	var usage map[string]any
+	var usageSource string
+	var usageStart, usageFinal map[string]any
 	for _, line := range strings.Split(string(data), "\n") {
 		if line == "" {
 			continue
@@ -310,7 +311,9 @@ func TestEndToEnd_CapturesRequestBody(t *testing.T) {
 			reqSample, _ = m["reqSample"].(string)
 			bytesUp, _ = m["bytesUp"].(float64)
 			if sse, ok := m["sse"].(map[string]any); ok {
-				usage, _ = sse["usage"].(map[string]any)
+				usageSource, _ = sse["usageSource"].(string)
+				usageStart, _ = sse["usageStart"].(map[string]any)
+				usageFinal, _ = sse["usageFinal"].(map[string]any)
 			}
 		}
 	}
@@ -320,19 +323,25 @@ func TestEndToEnd_CapturesRequestBody(t *testing.T) {
 	if !strings.Contains(reqSample, marker) {
 		t.Fatalf("expected reqSample to contain the system prompt marker %q, got %q", marker, reqSample)
 	}
-	if usage == nil {
-		t.Fatalf("expected sse.usage in the log, got none")
+	// Usage is kept per source: message_start carries the prompt-side counts, each
+	// message_delta the running output. They are logged separately, never merged.
+	if usageSource != "message_start" {
+		t.Fatalf("expected usageSource=message_start, got %q", usageSource)
 	}
-	// input from message_start, output from message_delta (the running final value),
-	// cache_read from message_start.
-	if got, _ := usage["inputTokens"].(float64); got != 1200 {
-		t.Fatalf("expected inputTokens=1200, got %v", got)
+	if usageStart == nil {
+		t.Fatalf("expected sse.usageStart in the log, got none")
 	}
-	if got, _ := usage["outputTokens"].(float64); got != 48 {
-		t.Fatalf("expected outputTokens=48 (final from message_delta), got %v", got)
+	if got, _ := usageStart["inputTokens"].(float64); got != 1200 {
+		t.Fatalf("expected usageStart.inputTokens=1200, got %v", got)
 	}
-	if got, _ := usage["cacheReadTokens"].(float64); got != 3000 {
-		t.Fatalf("expected cacheReadTokens=3000, got %v", got)
+	if got, _ := usageStart["cacheReadTokens"].(float64); got != 3000 {
+		t.Fatalf("expected usageStart.cacheReadTokens=3000, got %v", got)
+	}
+	if usageFinal == nil {
+		t.Fatalf("expected sse.usageFinal in the log, got none")
+	}
+	if got, _ := usageFinal["outputTokens"].(float64); got != 48 {
+		t.Fatalf("expected usageFinal.outputTokens=48 (running final from message_delta), got %v", got)
 	}
 }
 

@@ -337,12 +337,50 @@ func (p *Proxy) finish(stat *diag.ConnStat, start time.Time) {
 		if tools := stat.SSE.ToolList(); len(tools) > 0 {
 			sseMap["tools"] = tools
 		}
-		if stat.SSE.GotUsage {
-			sseMap["usage"] = map[string]any{
-				"inputTokens":       stat.SSE.InputTokens,
-				"outputTokens":      stat.SSE.OutputTokens,
-				"cacheReadTokens":   stat.SSE.CacheReadTokens,
-				"cacheCreateTokens": stat.SSE.CacheCreateTokens,
+		// Stream text statistics: how much answer text the turn produced, in how
+		// many deltas, how much hidden reasoning, and the trailing stretch of text.
+		// These show the shape of the response — a forged end_turn over a truncated
+		// stream leaves a short answer ending on a dangling marker, which textTail
+		// captures. Only emitted when the stream carried text, to keep the record
+		// quiet for tool-only or empty turns.
+		if stat.SSE.TextChars > 0 || stat.SSE.TextDeltas > 0 {
+			sseMap["textChars"] = stat.SSE.TextChars
+			sseMap["textDeltas"] = stat.SSE.TextDeltas
+			if tail := stat.SSE.TextTail(); tail != "" {
+				sseMap["textTail"] = tail
+			}
+			if stat.SSE.DanglingText() {
+				sseMap["danglingText"] = true
+			}
+		}
+		if stat.SSE.ThinkChars > 0 {
+			sseMap["thinkChars"] = stat.SSE.ThinkChars
+		}
+		// Usage is kept per source event, never merged: a relay that rewrites the
+		// protocol reports different numbers in message_start vs message_delta, and
+		// collapsing them makes the same field mean different things depending on how
+		// far the stream got. Emit both, plus usageSource naming which one the
+		// prompt-side summary drew from, and usageMismatch flagging disagreement.
+		if stat.SSE.GotUsage() {
+			sseMap["usageSource"] = stat.SSE.UsageSource()
+			if stat.SSE.UsageMismatch() {
+				sseMap["usageMismatch"] = true
+			}
+			if stat.SSE.GotStartUsage {
+				sseMap["usageStart"] = map[string]any{
+					"inputTokens":       stat.SSE.StartInputTokens,
+					"outputTokens":      stat.SSE.StartOutputTokens,
+					"cacheReadTokens":   stat.SSE.StartCacheReadTokens,
+					"cacheCreateTokens": stat.SSE.StartCacheCreateTokens,
+				}
+			}
+			if stat.SSE.GotFinalUsage {
+				sseMap["usageFinal"] = map[string]any{
+					"inputTokens":       stat.SSE.FinalInputTokens,
+					"outputTokens":      stat.SSE.FinalOutputTokens,
+					"cacheReadTokens":   stat.SSE.FinalCacheReadTokens,
+					"cacheCreateTokens": stat.SSE.FinalCacheCreateTokens,
+				}
 			}
 		}
 		m["sse"] = sseMap
