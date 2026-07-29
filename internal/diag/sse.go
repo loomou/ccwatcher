@@ -34,8 +34,8 @@ type SSEState struct {
 	GotUsage          bool
 
 	// Content-block presence, tracked to tell a real answer from an empty one. A
-	// relay that mis-reads the upstream stream (see Kiro-Go #145/#146) can forge a
-	// clean message_stop after shipping only "thinking" and no actual answer text.
+	// relay that mis-reads the upstream stream can forge a clean message_stop after
+	// shipping only "thinking" and no actual answer text.
 	// GotText means a text content block carried non-whitespace text; GotThinking
 	// means a thinking/reasoning block carried content. HasAnswer() combines text
 	// with tool calls to decide whether the turn actually delivered anything.
@@ -66,8 +66,8 @@ func (t *ToolCall) ArgsEmpty() bool {
 
 // ArgsInvalid reports whether the tool carried non-empty arguments that do not
 // parse as JSON — the fingerprint of a relay that split or truncated a tool
-// call's argument stream (Kiro-Go #145). Empty args are not "invalid" (that is
-// ArgsEmpty's job); only a non-empty blob that fails to unmarshal counts.
+// call's argument stream. Empty args are not "invalid" (that is ArgsEmpty's
+// job); only a non-empty blob that fails to unmarshal counts.
 func (t *ToolCall) ArgsInvalid() bool {
 	s := strings.TrimSpace(t.args.String())
 	if s == "" || s == "{}" {
@@ -287,16 +287,30 @@ func (s *SSEState) TokenSummary() string {
 // HasAnswer reports whether the stream actually delivered something a client can
 // use: real answer text or at least one tool call. Thinking-only does not count.
 // A stream that ends "cleanly" (message_stop) but has no answer is the fingerprint
-// of a relay forging a completion after mis-reading the upstream stream (Kiro-Go
-// #146): it shipped the reasoning but dropped the answer, then faked end_turn.
+// of a relay forging a completion after mis-reading the upstream stream: it shipped
+// the reasoning but dropped the answer, then faked end_turn.
 func (s *SSEState) HasAnswer() bool {
 	return s.GotText || len(s.ToolOrder) > 0
 }
 
+// AnyToolArgsEmpty reports whether any named tool call ended up with empty
+// arguments. A tool that was named but received nothing usually means its
+// argument stream was dropped; a few no-argument tools legitimately take {},
+// which is why this is reported as a weaker signal than AnyToolArgsInvalid.
+// Unnamed blocks are skipped: without a name there is no tool to judge.
+func (s *SSEState) AnyToolArgsEmpty() bool {
+	for _, idx := range s.ToolOrder {
+		if tc := s.Tools[idx]; tc != nil && tc.Name != "" && tc.ArgsEmpty() {
+			return true
+		}
+	}
+	return false
+}
+
 // AnyToolArgsInvalid reports whether any tool call carried non-empty arguments
 // that fail to parse as JSON — the fingerprint of a relay that split or truncated
-// a tool call's argument stream (Kiro-Go #145), leaving the client unable to run
-// the tool with the intended input.
+// a tool call's argument stream, leaving the client unable to run the tool with
+// the intended input.
 func (s *SSEState) AnyToolArgsInvalid() bool {
 	for _, idx := range s.ToolOrder {
 		if tc := s.Tools[idx]; tc != nil && tc.ArgsInvalid() {

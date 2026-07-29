@@ -238,7 +238,7 @@ func TestClassify_CountTokensNotTruncated(t *testing.T) {
 	}
 }
 
-// stop_no_answer: the Kiro-Go #146 fingerprint. The relay forged a clean
+// stop_no_answer: a forged completion. The relay sent a clean
 // message_stop+end_turn after shipping only "thinking" — no answer text, no
 // tool call. A stop_reason alone says "clean"; the empty payload says otherwise.
 func TestClassify_StopNoAnswer(t *testing.T) {
@@ -282,7 +282,7 @@ func TestClassify_ToolCallCountsAsAnswer(t *testing.T) {
 	}
 }
 
-// tool_args_incomplete: the Kiro-Go #145 fingerprint. A tool call arrived with
+// tool_args_incomplete: a mangled tool stream. A tool call arrived with
 // non-empty arguments that don't parse as JSON — the relay split or truncated
 // the argument stream, so the client can't run the tool with the intended input.
 func TestClassify_ToolArgsIncomplete(t *testing.T) {
@@ -315,5 +315,106 @@ func TestClassify_ToolArgsValidIsClean(t *testing.T) {
 	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
 	if v := c.Classify(); v != "clean_stop:tool_use" {
 		t.Fatalf("expected clean_stop:tool_use, got %q", v)
+	}
+}
+
+// tool_use_no_tool: a stream that claims it stopped to call a tool but never
+// sent a tool_use block contradicts itself — no legitimate stream does this, so
+// it is a stronger forgery signal than a missing answer on end_turn.
+func TestClassify_ToolUseNoTool(t *testing.T) {
+	s := feedChunks(
+		"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "tool_use_no_tool" {
+		t.Fatalf("expected tool_use_no_tool, got %q", v)
+	}
+}
+
+// tool_args_empty: the tool was named but its arguments never arrived. Weaker
+// than tool_args_incomplete (a few no-argument tools legitimately take {}), but
+// it must not be reported as a clean stop.
+func TestClassify_ToolArgsEmpty(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	if !s.AnyToolArgsEmpty() {
+		t.Fatalf("expected AnyToolArgsEmpty=true")
+	}
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "tool_args_empty" {
+		t.Fatalf("expected tool_args_empty, got %q", v)
+	}
+}
+
+// An unnamed tool block carries no tool to judge, so empty args there must not
+// trip the empty-args check.
+func TestSSE_AnyToolArgsEmptySkipsUnnamed(t *testing.T) {
+	s := feedChunks(
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\"}}\n\n",
+	)
+	if s.AnyToolArgsEmpty() {
+		t.Fatalf("expected AnyToolArgsEmpty=false for an unnamed tool block")
+	}
+}
+
+// stop_no_reason: message_stop arrived but no stop_reason ever did. A real
+// Anthropic stream always carries one, so the terminator outlived the metadata
+// that explains it — previously this fell through to a bare, unexplained code.
+func TestClassify_StopWithoutReason(t *testing.T) {
+	s := feedChunks(
+		"event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+	)
+	c := &ConnStat{IsStream: true, SSE: s, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "stop_no_reason" {
+		t.Fatalf("expected stop_no_reason, got %q", v)
+	}
+}
+
+// A non-streaming /v1/messages call returns one plain JSON body and never sends
+// message_stop. Judging it by stream shape reported every successful call as a
+// truncation, so it gets its own verdict.
+func TestClassify_NonStreamOK(t *testing.T) {
+	c := &ConnStat{IsNonStream: true, Status: 200, UpstrEnded: true, ClosedBy: "server", Reason: "upstream_end"}
+	if v := c.Classify(); v != "non_stream_ok" {
+		t.Fatalf("expected non_stream_ok, got %q", v)
+	}
+}
+
+// A non-streaming response cut off before the body finished is a real failure.
+func TestClassify_NonStreamIncomplete(t *testing.T) {
+	c := &ConnStat{IsNonStream: true, Status: 200, ClosedBy: "server", Reason: "upstream_error"}
+	if v := c.Classify(); v != "non_stream_incomplete" {
+		t.Fatalf("expected non_stream_incomplete, got %q", v)
+	}
+}
+
+// Every verdict Classify can produce must render with a label and a cause, so no
+// real 断流 can surface in the log as a bare code with no explanation.
+func TestVerdictZH_AllVerdictsExplained(t *testing.T) {
+	codes := []string{
+		"clean_stop:end_turn", "clean_stop:max_tokens", "stop_no_answer",
+		"tool_args_incomplete", "tool_use_no_tool", "tool_args_empty",
+		"stop_no_reason", "non_stream_ok", "non_stream_incomplete",
+		"count_tokens_ok", "count_tokens_incomplete", "truncated_no_stop",
+		"stalled_then_close", "stalled_then_reset", "server_reset", "timeout",
+		"sse_error:overloaded_error", "http_error:429", "client_closed_first",
+		"upstream_error", "upstream_end", "client_write_error", "unknown",
+	}
+	for _, code := range codes {
+		icon, label, cause := VerdictZH(code)
+		if icon == "" || label == "" || cause == "" {
+			t.Errorf("VerdictZH(%q) = (%q, %q, %q); every verdict needs an icon, label and cause",
+				code, icon, label, cause)
+		}
+		if label == code {
+			t.Errorf("VerdictZH(%q) fell through to the default branch (label is the raw code)", code)
+		}
 	}
 }

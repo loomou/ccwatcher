@@ -117,20 +117,18 @@ func (p *Proxy) handleRequest(client net.Conn, req *http.Request) bool {
 	// Classify the endpoint precisely. count_tokens shares the /v1/messages
 	// prefix but is a plain JSON request/response, not an SSE stream — treating it
 	// as a stream would flag every count as a truncated_no_stop 断流. Check it
-	// first, and only treat the true streaming endpoint as a stream.
+	// first; whether the remaining /v1/messages traffic is actually a stream is
+	// decided from the response Content-Type below, not from the path alone.
 	path := req.URL.Path
 	isCount := strings.HasSuffix(path, "/v1/messages/count_tokens") ||
 		strings.HasSuffix(path, "/messages/count_tokens")
+	isMessages := !isCount && strings.Contains(path, "/v1/messages")
 	stat := &diag.ConnStat{
 		ID:            id,
 		Host:          p.Cfg.Target,
 		Method:        req.Method,
 		Path:          path,
 		IsCountTokens: isCount,
-		IsStream:      !isCount && strings.Contains(path, "/v1/messages"),
-	}
-	if stat.IsStream {
-		stat.SSE = &diag.SSEState{}
 	}
 
 	// Read the request body so we can both forward it and record it. This is the
@@ -186,6 +184,20 @@ func (p *Proxy) handleRequest(client net.Conn, req *http.Request) bool {
 	}
 	defer resp.Body.Close()
 	stat.Status = resp.StatusCode
+
+	// Now that the response headers are in, decide whether this really is an SSE
+	// stream. The path alone is not enough: a /v1/messages call with "stream":false
+	// returns one plain JSON message and never sends message_stop, so treating it
+	// as a stream would report every successful non-streaming call as a truncated
+	// 断流. text/event-stream is the authoritative signal.
+	if isMessages {
+		if isEventStream(resp.Header.Get("Content-Type")) {
+			stat.IsStream = true
+			stat.SSE = &diag.SSEState{}
+		} else {
+			stat.IsNonStream = true
+		}
+	}
 
 	// Write status line + headers back to the client. Strip hop-by-hop headers
 	// and force close-delimited framing: we relay an unknown-length body (SSE)
@@ -384,6 +396,17 @@ func dashIfEmpty(s string) string {
 
 func writeGatewayError(client net.Conn) {
 	client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+}
+
+// isEventStream reports whether a Content-Type marks an SSE stream. The header
+// may carry parameters ("text/event-stream; charset=utf-8"), so match the media
+// type only. An empty or absent Content-Type is not a stream.
+func isEventStream(ct string) bool {
+	mt := ct
+	if i := strings.IndexByte(mt, ';'); i >= 0 {
+		mt = mt[:i]
+	}
+	return strings.EqualFold(strings.TrimSpace(mt), "text/event-stream")
 }
 
 // isHopByHop reports whether a header is connection-specific and must not be

@@ -480,3 +480,150 @@ func TestEndToEnd_CountTokens(t *testing.T) {
 		t.Fatalf("expected countTokens=152000 in the log, got %v (present=%v)", countTokens, haveCount)
 	}
 }
+
+// TestEndToEnd_NonStreamingMessages drives a POST /v1/messages that the relay
+// answers with one plain JSON message ("stream":false) instead of an SSE stream.
+// Such a response is complete without ever sending message_stop, so judging it by
+// stream shape would report every successful non-streaming call as a truncated
+// 断流. Asserts the proxy detects it from the response Content-Type and lands on
+// non_stream_ok.
+func TestEndToEnd_NonStreamingMessages(t *testing.T) {
+	dir := t.TempDir()
+	orig, _ := os.Getwd()
+	os.Chdir(dir)
+	defer os.Chdir(orig)
+
+	host := "relay.test.local"
+	cp, err := certs.EnsureCerts(host)
+	if err != nil {
+		t.Fatalf("EnsureCerts: %v", err)
+	}
+	leaf, err := tls.LoadX509KeyPair(cp.LeafCert, cp.LeafKey)
+	if err != nil {
+		t.Fatalf("load leaf: %v", err)
+	}
+
+	relayLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{leaf}})
+	if err != nil {
+		t.Fatalf("relay listen: %v", err)
+	}
+	defer relayLn.Close()
+	relayPort := relayLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		conn, err := relayLn.Accept()
+		if err != nil {
+			return
+		}
+		br := bufio.NewReader(conn)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		io.ReadAll(req.Body)
+		req.Body.Close()
+		// A complete non-streaming Messages response: application/json, no SSE.
+		payload := `{"type":"message","role":"assistant","stop_reason":"end_turn",` +
+			`"content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":10,"output_tokens":2}}`
+		fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			len(payload), payload)
+		conn.Close()
+	}()
+
+	lg, logPath, err := logx.New(filepath.Join(dir, "logs"))
+	if err != nil {
+		t.Fatalf("logger: %v", err)
+	}
+	defer lg.Close()
+
+	p := &Proxy{
+		Cfg: config.Config{
+			Target: host, TargetPrt: relayPort,
+			StallMS: 60000, ProbeMS: 600000, BodyMode: "full",
+		},
+		Log:    lg,
+		TLSCfg: &tls.Config{Certificates: []tls.Certificate{leaf}},
+	}
+
+	caPEM0, _ := os.ReadFile(cp.CACert)
+	upPool := x509.NewCertPool()
+	upPool.AppendCertsFromPEM(caPEM0)
+	tr := StreamClient.Transport.(*http.Transport)
+	origDial := tr.DialContext
+	origTLS := tr.TLSClientConfig
+	relayAddr := fmt.Sprintf("127.0.0.1:%d", relayPort)
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, relayAddr)
+	}
+	tr.TLSClientConfig = &tls.Config{RootCAs: upPool, ServerName: host}
+	defer func() { tr.DialContext = origDial; tr.TLSClientConfig = origTLS }()
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	defer proxyLn.Close()
+	srv := &http.Server{Handler: p}
+	go srv.Serve(proxyLn)
+	defer srv.Close()
+	proxyPort := proxyLn.Addr().(*net.TCPAddr).Port
+
+	caPEM, _ := os.ReadFile(cp.CACert)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+
+	raw, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", proxyPort))
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer raw.Close()
+	fmt.Fprintf(raw, "CONNECT %s:%d HTTP/1.1\r\nHost: %s\r\n\r\n", host, relayPort, host)
+	br := bufio.NewReader(raw)
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read connect resp: %v", err)
+		}
+		if strings.TrimSpace(line) == "" {
+			break
+		}
+	}
+
+	tc := tls.Client(raw, &tls.Config{ServerName: host, RootCAs: pool})
+	if err := tc.Handshake(); err != nil {
+		t.Fatalf("client tls handshake: %v", err)
+	}
+	body := `{"model":"claude-opus-5","stream":false,"messages":[{"role":"user","content":"hi"}]}`
+	fmt.Fprintf(tc, "POST /v1/messages HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		host, len(body), body)
+	io.ReadAll(tc)
+
+	lg.Sync()
+	time.Sleep(150 * time.Millisecond)
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	var verdict string
+	var sawSSE bool
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) != nil {
+			continue
+		}
+		if m["event"] == "conn_close" {
+			verdict, _ = m["verdict"].(string)
+			_, sawSSE = m["sse"]
+		}
+	}
+	if verdict != "non_stream_ok" {
+		t.Fatalf("expected non_stream_ok, got %q", verdict)
+	}
+	// No SSE state should have been created for a non-streaming response.
+	if sawSSE {
+		t.Fatalf("expected no sse object in the log for a non-streaming response")
+	}
+}
